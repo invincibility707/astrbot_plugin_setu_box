@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>涩图本子盒子 · 控制台</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">SB</div>
+        <div>
+          <h1 id="plugin-title">涩图本子盒子 · 控制台</h1>
+          <p class="subtitle">会话分级治理 · 多源健康与冷却 · 自定义 API · 标签安全 · 持久化撤回队列</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="version-pill" class="pill">v1.0.0</span>
+        <button type="button" id="btn-refresh" class="btn btn-primary">刷新数据</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
+
+    <section class="kpi-grid" aria-label="关键指标概览">
+      <article class="kpi-card">
+        <span class="kpi-label">默认内容分级</span>
+        <strong id="kpi-rating" class="kpi-value">SFW</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">已配置会话策略</span>
+        <strong id="kpi-sessions" class="kpi-value">0</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">冷却中数据源</span>
+        <strong id="kpi-cooling" class="kpi-value">0</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">待执行撤回任务</span>
+        <strong id="kpi-revokes" class="kpi-value">0</strong>
+      </article>
+    </section>
+
+    <main class="tabs">
+      <div class="tablist-wrap">
+        <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="控制台功能分区">
+          <button type="button" role="tab" id="tab-sessions" aria-selected="true" focusgroupstart>会话分级与权限</button>
+          <button type="button" role="tab" id="tab-sources" aria-selected="false">数据源与 JM 域名</button>
+          <button type="button" role="tab" id="tab-custom" aria-selected="false">自定义 API</button>
+          <button type="button" role="tab" id="tab-safety" aria-selected="false">标签别名与屏蔽词</button>
+          <button type="button" role="tab" id="tab-revokes" aria-selected="false">自动撤回队列</button>
+        </div>
+      </div>
+
+      <div class="panels-grid">
+        <!-- Tab 1: Sessions -->
+        <section role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions" tabindex="0">
+          <div class="panel-inner">
+            <div class="card">
+              <h2>新增 / 更新会话策略</h2>
+              <p class="hint">支持完整 AstrBot <code>unified_msg_origin</code>（如 <code>aiocqhttp:GroupMessage:123456</code>）或纯群号 <code>123456</code>。未配置会话将回退至全局默认设置。</p>
+              <form id="session-form" class="form-grid">
+                <label class="field">
+                  <span>会话 ID（UMO 或群号）</span>
+                  <input type="text" id="sess-id" required placeholder="例如 123456 或 aiocqhttp:GroupMessage:123456">
+                </label>
+                <label class="field">
+                  <span>内容分级模式</span>
+                  <select id="sess-rating">
+                    <option value="sfw">SFW（仅全年龄安全图）</option>
+                    <option value="mix">MIX（允许混排，支持按需 R18）</option>
+                    <option value="r18">R18（允许限制级内容）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>色图发送模式覆盖</span>
+                  <select id="sess-delivery">
+                    <option value="">跟随全局默认</option>
+                    <option value="auto">auto（单张直发 / 多张合并转发）</option>
+                    <option value="direct">direct（始终直发）</option>
+                    <option value="forward">forward（始终合并转发）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>R18 DOCX 封装覆盖</span>
+                  <select id="sess-docx">
+                    <option value="inherit">跟随全局默认</option>
+                    <option value="true">强制开启 DOCX 封装</option>
+                    <option value="false">关闭 DOCX 封装</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>自动撤回延迟覆盖（秒，留空跟全局）</span>
+                  <input type="number" id="sess-revoke" min="0" max="86400" placeholder="留空跟随全局">
+                </label>
+                <label class="field">
+                  <span>备注</span>
+                  <input type="text" id="sess-note" maxlength="120" placeholder="例如：核心二次元交流群">
+                </label>
+                <div class="checkbox-row">
+                  <label class="check-label"><input type="checkbox" id="sess-enabled" checked><span>启用本插件</span></label>
+                  <label class="check-label"><input type="checkbox" id="sess-allow-setu" checked><span>允许色图</span></label>
+                  <label class="check-label"><input type="checkbox" id="sess-allow-dj" checked><span>允许本子</span></label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">保存会话策略</button>
+                  <button type="reset" class="btn btn-ghost">清空表单</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2 id="sessions-table-caption">已保存会话策略</h2>
+              <div tabindex="0" role="region" aria-labelledby="sessions-table-caption" class="table-wrapper">
+                <table class="data-table sessions-table">
+                  <thead>
+                    <tr>
+                      <th>会话 ID</th>
+                      <th>状态</th>
+                      <th>分级</th>
+                      <th>模块授权</th>
+                      <th>防风控覆盖</th>
+                      <th>备注</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sessions-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Sources & JM Domains -->
+        <section role="tabpanel" id="panel-sources" aria-labelledby="tab-sources" hidden="until-found">
+          <div class="panel-inner">
+            <div class="card">
+              <div class="card-head">
+                <h2 id="sources-table-caption">上游数据源健康度与异常冷却</h2>
+                <button type="button" id="btn-reset-all-sources" class="btn btn-secondary">全部解除冷却</button>
+              </div>
+              <div tabindex="0" role="region" aria-labelledby="sources-table-caption" class="table-wrapper">
+                <table class="data-table sources-table">
+                  <thead>
+                    <tr>
+                      <th>数据源</th>
+                      <th>类型</th>
+                      <th>状态</th>
+                      <th>成功 / 失败</th>
+                      <th>最近延迟</th>
+                      <th>最近错误</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sources-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>JM（禁漫）移动端 API 域名池</h2>
+              <p class="hint">每行一个域名（无需填 <code>https://</code>），请求异常时自动故障切换并进入单节点冷却。</p>
+              <form id="jm-domains-form" class="stack-form">
+                <label class="field">
+                  <span>JM 域名列表（每行一条）</span>
+                  <textarea id="jm-domains-input" rows="5" placeholder="www.cdnmhws.cc"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">保存 JM 域名列表</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Custom APIs -->
+        <section role="tabpanel" id="panel-custom" aria-labelledby="tab-custom" hidden="until-found">
+          <div class="panel-inner">
+            <div class="card">
+              <h2>自定义色图 / 本子 JSON API 管理</h2>
+              <p class="hint">支持点路径与 <code>|</code> 回退提取（例如 <code>urls.original|urls.regular|url</code>）。可直接编辑 JSON 数组保存，持久化到 SQLite 立即生效。</p>
+              <form id="custom-apis-form" class="stack-form">
+                <label class="field">
+                  <span>自定义色图 API 列表（JSON 数组）</span>
+                  <textarea id="custom-setu-json" rows="8" spellcheck="false"></textarea>
+                </label>
+                <label class="field">
+                  <span>自定义本子 API 列表（JSON 数组）</span>
+                  <textarea id="custom-dj-json" rows="7" spellcheck="false"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">校验并保存自定义 API</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Safety & Tag Aliases -->
+        <section role="tabpanel" id="panel-safety" aria-labelledby="tab-safety" hidden="until-found">
+          <div class="panel-inner">
+            <div class="card">
+              <h2>内容安全与自定义屏蔽词</h2>
+              <p class="hint">内置 <strong id="hard-blocked-count">0</strong> 条不可绕过的硬性违禁词保护（拦截未成年/违法/极端内容）；下方可追加自定义屏蔽词。</p>
+              <form id="safety-form" class="stack-form">
+                <label class="field">
+                  <span>自定义屏蔽词（逗号或换行分隔）</span>
+                  <textarea id="blocked-tags-input" rows="3" placeholder="guro, gore, 血腥, 猎奇"></textarea>
+                </label>
+                <label class="field">
+                  <span>标签别名映射（每行一条，格式：<code>别名 = 目标标签</code>）</span>
+                  <textarea id="aliases-input" rows="8" placeholder="ba = 碧蓝档案"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">保存安全词与别名</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: Revoke Queue -->
+        <section role="tabpanel" id="panel-revokes" aria-labelledby="tab-revokes" hidden="until-found">
+          <div class="panel-inner">
+            <div class="card">
+              <h2 id="revokes-table-caption">SQLite 持久化自动撤回队列</h2>
+              <p class="hint">AstrBot 重启后未到期的撤回任务会自动恢复调度，也可在此手动取消指定任务。</p>
+              <div tabindex="0" role="region" aria-labelledby="revokes-table-caption" class="table-wrapper">
+                <table class="data-table revokes-table">
+                  <thead>
+                    <tr>
+                      <th>任务 ID</th>
+                      <th>类型</th>
+                      <th>会话</th>
+                      <th>消息 ID</th>
+                      <th>计划执行时间</th>
+                      <th>重试次数</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="revokes-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

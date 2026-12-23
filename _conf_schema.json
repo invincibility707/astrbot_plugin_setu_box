@@ -1,0 +1,271 @@
+{
+  "setu_enabled": {
+    "description": "启用色图模块",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后所有色图指令、自然语言色图请求和色图 LLM 工具均会拒绝执行"
+  },
+  "doujinshi_enabled": {
+    "description": "启用本子模块",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后所有随机本子、搜本子、JM 车牌号与本子 LLM 工具均会拒绝执行"
+  },
+  "natural_language_enabled": {
+    "description": "启用自然语言短语触发",
+    "type": "bool",
+    "default": true,
+    "hint": "支持“来三张白丝色图”“来份碧蓝档案本子”等锚定式自然语言触发（自动忽略 / ! ！ \\ 命令前缀）"
+  },
+  "llm_tools_enabled": {
+    "description": "允许大模型调用色图/本子工具",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭以防 AI 误调用；开启后向 AstrBot 注册 get_setu_image 与 get_random_doujinshi 工具"
+  },
+  "default_rating_mode": {
+    "description": "默认内容分级模式",
+    "type": "string",
+    "default": "sfw",
+    "options": ["sfw", "mix", "r18"],
+    "hint": "默认仅 SFW（安全全年龄），建议仅在信任群聊通过管理员指令或 Web Dashboard 单独开启 mix/r18"
+  },
+  "access_control_mode": {
+    "description": "默认会话访问控制模式",
+    "type": "string",
+    "default": "blacklist",
+    "options": ["blacklist", "whitelist"],
+    "hint": "blacklist=默认放行并拦截黑名单会话；whitelist=仅放行白名单会话"
+  },
+  "session_whitelist": {
+    "description": "会话白名单（完整 UMO 或群号/用户ID）",
+    "type": "list",
+    "default": [],
+    "hint": "支持填完整 unified_msg_origin（如 aiocqhttp:GroupMessage:123456）或纯群号 123456"
+  },
+  "session_blacklist": {
+    "description": "会话黑名单（完整 UMO 或群号/用户ID）",
+    "type": "list",
+    "default": [],
+    "hint": "命中黑名单的会话将禁止使用本插件"
+  },
+  "admin_users": {
+    "description": "插件额外管理员 QQ/用户 ID 列表",
+    "type": "list",
+    "default": [],
+    "hint": "除 AstrBot 超级管理员外，额外允许执行 /色图模式、/色图开关 等群内管理指令的用户 ID"
+  },
+  "setu_api_type": {
+    "description": "色图默认数据源",
+    "type": "string",
+    "default": "all",
+    "options": ["all", "lolicon", "sexnyan", "custom"],
+    "hint": "all=多源自动轮询与故障冷却切换；lolicon/sexnyan/custom=锁定单源"
+  },
+  "lolicon_api_url": {
+    "description": "Lolicon v2 接口地址",
+    "type": "string",
+    "default": "https://api.lolicon.app/setu/v2",
+    "hint": "默认官方 Lolicon v2 API，可替换为自建反代地址"
+  },
+  "pixiv_image_proxy": {
+    "description": "Pixiv 图片反代域名",
+    "type": "string",
+    "default": "i.pixiv.re",
+    "hint": "用于替换 i.pximg.net 提升国内下载成功率（如 i.pixiv.re / i.pixiv.cat，留空直连）"
+  },
+  "sexnyan_api_url": {
+    "description": "SexNyan v2 接口地址",
+    "type": "string",
+    "default": "https://sex.nyan.xyz/api/v2/",
+    "hint": "SexNyan 兼容接口地址，异常时自动进入单源冷却"
+  },
+  "exclude_ai_default": {
+    "description": "默认排除 AI 绘图作品",
+    "type": "bool",
+    "default": true,
+    "hint": "向支持该参数的上游（如 Lolicon v2）默认传递 excludeAI=true"
+  },
+  "setu_max_count": {
+    "description": "单次色图最大请求张数",
+    "type": "int",
+    "default": 5,
+    "hint": "建议 1~10，避免单次发送过多触发平台风控"
+  },
+  "setu_delivery_mode": {
+    "description": "色图发送模式",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "direct", "forward"],
+    "hint": "auto=单张直发、多张走合并转发（OneBot）；direct=全部直发；forward=始终尝试合并转发"
+  },
+  "r18_docx_mode": {
+    "description": "R18 色图自动封装为 DOCX 发送",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，包含 R18 图片的请求会自动打包为 .docx 文件发送以降低图片风控概率"
+  },
+  "anti_hash_perturb": {
+    "description": "开启防哈希微扰（修改图片 MD5）",
+    "type": "bool",
+    "default": true,
+    "hint": "发送图片前对角落 1 像素做肉眼不可见的微小扰动并剥离冗余元数据，防止图片哈希拦截"
+  },
+  "setu_cooldown_seconds": {
+    "description": "色图单用户冷却时间（秒）",
+    "type": "int",
+    "default": 15,
+    "hint": "参数错误或上游彻底失败不消耗冷却；设为 0 关闭"
+  },
+  "setu_daily_quota": {
+    "description": "色图单用户每日配额（张，0 为不限）",
+    "type": "int",
+    "default": 30,
+    "hint": "按自然日统计单用户已获取的色图张数，0 表示不限制"
+  },
+  "doujinshi_random_api_url": {
+    "description": "随机本子 API 地址（Atri 格式）",
+    "type": "string",
+    "default": "https://api.atri.rodeo/v1/doujinshi/random",
+    "hint": "参考仓库同款随机本子接口，支持标签过滤；可替换为兼容接口"
+  },
+  "doujinshi_source_mode": {
+    "description": "随机本子默认数据源",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "atri", "jm", "custom"],
+    "hint": "auto=优先 Atri，异常冷却时自动回退自定义源或 JM 热门随机"
+  },
+  "jm_api_domains": {
+    "description": "JM（禁漫）移动端 API 域名列表",
+    "type": "list",
+    "default": [
+      "www.cdnmhws.cc",
+      "www.cdnmhwscc.vip",
+      "www.cdnblackmyth.club",
+      "www.cdnuc.vip"
+    ],
+    "hint": "按顺序轮询并带异常自动冷却；可在 Web Dashboard 动态更新"
+  },
+  "jm_cdn_domain": {
+    "description": "JM 图片 CDN 域名（留空自动复用接口响应/当前域名）",
+    "type": "string",
+    "default": "cdn-msp.jmapiproxy2.cc",
+    "hint": "若图片下载慢或 403，可更换为可用的 JM 图片 CDN 域名"
+  },
+  "doujinshi_format": {
+    "description": "本子打包格式",
+    "type": "string",
+    "default": "pdf",
+    "options": ["pdf", "zip"],
+    "hint": "pdf=单文件多页 PDF（默认，手机端直看方便）；zip=标准图片压缩包"
+  },
+  "doujinshi_password": {
+    "description": "本子默认加密密码（留空则不加密）",
+    "type": "string",
+    "default": "",
+    "hint": "填写密码后，PDF/ZIP 均会自动加密防和谐，发送文件时随消息告知解压/打开密码"
+  },
+  "doujinshi_max_pages": {
+    "description": "单本最大打包页数",
+    "type": "int",
+    "default": 80,
+    "hint": "超出页数将截断至前 N 页并提示，避免超时与内存占用过高"
+  },
+  "doujinshi_max_file_mb": {
+    "description": "本子目标体积上限（MB）",
+    "type": "int",
+    "default": 35,
+    "hint": "打包超出该体积时自动降低分辨率与 JPEG 质量重试压缩"
+  },
+  "doujinshi_download_concurrency": {
+    "description": "本子页图并发下载数",
+    "type": "int",
+    "default": 4,
+    "hint": "建议 2~6，过高易被上游限流"
+  },
+  "doujinshi_cooldown_seconds": {
+    "description": "本子单用户冷却时间（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "参数错误或未搜到结果不消耗冷却；设为 0 关闭"
+  },
+  "doujinshi_daily_quota": {
+    "description": "本子单用户每日配额（本，0 为不限）",
+    "type": "int",
+    "default": 5,
+    "hint": "防止高频大文件拉取耗尽带宽或触发群文件风控"
+  },
+  "auto_revoke_delay": {
+    "description": "自动撤回延迟（秒，0 为关闭）",
+    "type": "int",
+    "default": 120,
+    "hint": "针对 OneBot/NapCat 消息延迟自动撤回，任务持久化到 SQLite，重启后仍会继续执行"
+  },
+  "auto_revoke_setu": {
+    "description": "对色图消息启用自动撤回",
+    "type": "bool",
+    "default": true,
+    "hint": "仅在 auto_revoke_delay > 0 时生效"
+  },
+  "auto_revoke_doujinshi": {
+    "description": "对本子文件消息启用自动撤回",
+    "type": "bool",
+    "default": true,
+    "hint": "仅在 auto_revoke_delay > 0 时生效"
+  },
+  "http_proxy": {
+    "description": "HTTP 代理地址（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 http://127.0.0.1:7890，供所有外部图源/本子源请求共用"
+  },
+  "http_timeout_seconds": {
+    "description": "单次 HTTP 请求总超时（秒）",
+    "type": "int",
+    "default": 20,
+    "hint": "建连超时固定收紧在 5 秒内以防国内节点假死"
+  },
+  "source_cooldown_seconds": {
+    "description": "上游异常自动冷却时长（秒）",
+    "type": "int",
+    "default": 180,
+    "hint": "某个数据源连续超时或返回 429/5xx 后进入冷却，期间自动跳过该源"
+  },
+  "custom_blocked_tags": {
+    "description": "自定义屏蔽标签列表",
+    "type": "list",
+    "default": ["guro", "ryona", "gore", "血腥", "猎奇"],
+    "hint": "在内置违禁词硬过滤基础上额外屏蔽的标签（大小写不敏感）"
+  },
+  "tag_aliases_json": {
+    "description": "标签别名映射 JSON（对象格式）",
+    "type": "string",
+    "default": "{\"ba\":\"碧蓝档案\",\"档案\":\"碧蓝档案\",\"原神\":\"Genshin Impact\",\"星铁\":\"崩坏：星穹铁道\",\"方舟\":\"明日方舟\",\"白丝\":\"白ストッキング\",\"黑丝\":\"黒ストッキング\",\"兽耳\":\"獣耳\",\"猫娘\":\"猫耳\",\"女仆\":\"メイド\"}",
+    "hint": "查询时自动展开别名，也可在 Web Dashboard 中可视化增删"
+  },
+  "custom_setu_apis_json": {
+    "description": "自定义色图 JSON API 列表（JSON 数组）",
+    "type": "string",
+    "default": "[]",
+    "hint": "每项支持 name/url/method/list_path/url_field/title_field/author_field/tags_field/r18_field/headers，可在 Web Dashboard 管理"
+  },
+  "custom_doujinshi_apis_json": {
+    "description": "自定义本子 JSON API 列表（JSON 数组）",
+    "type": "string",
+    "default": "[]",
+    "hint": "每项支持 name/url/method/title_field/pages_field/tags_field/author_field/id_field/headers，可在 Web Dashboard 管理"
+  },
+  "temp_file_ttl_seconds": {
+    "description": "临时打包文件保留时长（秒）",
+    "type": "int",
+    "default": 600,
+    "hint": "发送完 DOCX/PDF/ZIP 后的缓存清理时间，全部存放于 AstrBot 官方插件数据目录"
+  },
+  "font_path": {
+    "description": "自定义中文字体路径（留空使用内置离线字体）",
+    "type": "string",
+    "default": "",
+    "hint": "可选覆盖 Pillow 帮助菜单与搜本卡片的中文字体文件"
+  }
+}
