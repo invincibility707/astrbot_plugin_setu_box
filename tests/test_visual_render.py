@@ -12,6 +12,7 @@ install_astrbot_stubs()
 from astrbot_plugin_setu_box.models import DoujinshiSearchItem, SessionPolicy  # noqa: E402
 from astrbot_plugin_setu_box.settings import PluginSettings  # noqa: E402
 from astrbot_plugin_setu_box.visual_render import (  # noqa: E402
+    _menu_sections,
     draw_supersampled_badge_text,
     format_help_menu_text,
     render_help_menu,
@@ -67,15 +68,22 @@ class TestVisualRender(unittest.TestCase):
     def test_render_help_search_and_status_cards(self):
         settings = PluginSettings.from_config({"doujinshi_enabled": False, "doujinshi_password": "abc"})
         policy = SessionPolicy(session_id="g1", rating_mode="mix")
+        # Strictly enforce pure `/` commands only (no non-command fluff)
+        for _, _, items in _menu_sections(settings):
+            for primary, _, _, _, _ in items:
+                self.assertTrue(primary.startswith("/"), f"Non-slash entry found in help menu: {primary}")
+
         text_fallback = format_help_menu_text(settings, policy)
         self.assertIn("[已关]", text_fallback)
         self.assertIn("MIX", text_fallback)
+        for forbidden in ("默认安全守卫", "防风控机制", "自然语言", "AstrBot Plugin Pages", "冷却与每日配额"):
+            self.assertNotIn(forbidden, text_fallback)
 
         help_png = render_help_menu(settings, policy)
         self.assertTrue(help_png.startswith(b"\x89PNG"))
         with Image.open(BytesIO(help_png)) as im:
-            self.assertEqual(im.width, 980)
-            self.assertGreater(im.height, 450)
+            self.assertEqual(im.width, 780)
+            self.assertGreater(im.height, 600)
 
         items = [
             DoujinshiSearchItem(

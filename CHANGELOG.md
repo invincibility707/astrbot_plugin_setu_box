@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1
+- **修复控制台点击失效**：修复 CSS Grid 中隐藏 `tabpanel`（`hidden="until-found"`）叠层拦截前 4 个页签输入框与按钮点击的问题。
+- **修复控制台数据拉取报错**：改为 `defer` + `DOMContentLoaded` 后动态解析 AstrBot 注入的 `window.AstrBotPluginView` / `window.AstrBotPluginPage`，彻底解决沙箱内 `Failed to fetch` 问题，并支持实时响应宿主明暗主题切换。
+- **控制台 UI 重构**：全面升级为宿主原生融合风格（联动 `--astrbot-color-*` 变量 + 轻光效与状态呼吸灯），升级为列表优先 + 原生 `<dialog>` 弹窗编辑 + 行内快捷开关/分级切换 + 自定义 API 可视化卡片 + JM 域名与屏蔽词/别名可视化芯片管理，并在 `metadata.yaml` 声明侧边栏中文标题与图标。
+- **`/涩图帮助` 视觉重制**：升级为 780px 竖版精品指令卡（融入 `logo.png`，适配 QQ 手机端免放大直读），严格仅展示 `/` 开头的真实指令与 1 行纯 `/` 快捷示例，移除所有非指令杂项说明。
+
 ## v1.0.0
 - 首次发布 `astrbot_plugin_setu_box`（涩图本子盒子）。
 - 实现多源色图引擎（Lolicon v2 + Pixiv 反代、SexNyan v2、自定义 JSON API、多源自动故障切换与单源冷却）。

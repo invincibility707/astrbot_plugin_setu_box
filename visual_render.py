@@ -352,51 +352,52 @@ def _fallback_cover(size: Tuple[int, int], seed: int) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# 1. Visual Help Menu (/色图帮助)
+# 1. Visual Help Menu (/色图帮助 · 780px Vertical Pure-Command Poster)
 # ---------------------------------------------------------------------------
-def _menu_sections(settings: PluginSettings) -> List[Tuple[str, str, List[Tuple[str, str]]]]:
-    setu_tag = "" if settings.setu_enabled else " [已关]"
-    dj_tag = "" if settings.doujinshi_enabled else " [已关]"
-    nl_tag = "" if settings.natural_language_enabled else " [已关]"
+_LOGO_PATH = Path(__file__).resolve().parent / "logo.png"
+
+
+def _load_rounded_logo(size: int = 56) -> Optional[Image.Image]:
+    if not _LOGO_PATH.is_file():
+        return None
+    try:
+        with Image.open(_LOGO_PATH) as src:
+            icon = ImageOps.fit(src.convert("RGBA"), (size, size), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=13, fill=255)
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        out.paste(icon, (0, 0), mask)
+        return out
+    except Exception:
+        return None
+
+
+def _menu_sections(
+    settings: PluginSettings,
+) -> List[Tuple[str, Tuple[int, int, int], List[Tuple[str, str, str, str, bool]]]]:
+    """Return strictly `/`-prefixed command sections: (title, accent_rgb, [(primary, aliases, args, desc, disabled)])."""
+    setu_off = not settings.setu_enabled
+    dj_off = not settings.doujinshi_enabled
     return [
         (
-            "多源色图检索",
-            "#7cc7ff",
+            "核心指令",
+            (124, 199, 255),
             [
-                (f"/色图 · /涩图 [数] [标签] [r18]{setu_tag}", "多源拉图（Lolicon/SexNyan/自定义）"),
-                (f"/来点色图 · /setu [标签]{setu_tag}", "支持中文数字、逗号/空格分隔与别名"),
-                (f"自然语言：来三张白丝色图{nl_tag}", "无需斜杠，支持末尾附带 r18/sfw"),
-                ("防风控机制", "自动合并转发、R18 DOCX、防哈希与撤回"),
+                ("/色图", "/涩图 · /setu", "[数] [标签] [r18]", "多源拉取动漫插画，自动防风控", setu_off),
+                ("/本子", "/随机本子", "[标签] [pdf|zip]", "随机拉取本子并打包发送", dj_off),
+                ("/搜本子", "/查本子", "<关键词>", "搜索本子并生成带封面序号选本卡", dj_off),
+                ("/jm", "/车牌", "<ID> [章节] [zip]", "车牌号直取并自动切片还原打包", dj_off),
+                ("/色图状态", "/涩图状态", "", "查看当前会话分级与数据源健康状态", False),
+                ("/色图帮助", "/涩图帮助", "", "展示本指令速查卡片", False),
             ],
         ),
         (
-            "本子随机 · 搜本 · 车牌",
-            "#ff9ec4",
+            "群管指令",
+            (248, 196, 108),
             [
-                (f"/本子 · /随机本子 [标签]{dj_tag}", "随机拉取本子并封装 PDF/ZIP 发送"),
-                (f"/搜本子 · /查本子 <关键词>{dj_tag}", "生成图文卡片，直接回复序号即可下载"),
-                (f"/jm · /车牌 <ID> [章节] [zip]{dj_tag}", "JM 车牌直取（自动切片还原与加密）"),
-                (f"自然语言：来份碧蓝档案本子{nl_tag}", "亦支持“看本子 422866”直达下载"),
-            ],
-        ),
-        (
-            "群内管理与治理",
-            "#ffd080",
-            [
-                ("/色图模式 <sfw|mix|r18>", "管理员热切换当前会话分级模式"),
-                ("/色图开关 <开|关> [色图|本子]", "按会话独立开关色图或本子模块"),
-                ("/色图状态 · /涩图状态", "查看会话权限、上游健康度与撤回队列"),
-                ("/色图重置冷却 [源名]", "手动解除异常上游的自动冷却状态"),
-            ],
-        ),
-        (
-            "安全与 Web 控制台",
-            "#7be3b5",
-            [
-                ("默认安全守卫", "全局默认 SFW，内置违禁词硬过滤不可绕过"),
-                ("冷却与每日配额", "参数错误绝不扣冷却，防高频刷屏与风控"),
-                ("AstrBot Plugin Pages", "内置原生网页控制台：会话/源/别名/撤回"),
-                ("/色图帮助 · /本子帮助", "随时召唤本图形化命令速查菜单"),
+                ("/色图模式", "/涩图模式", "<sfw|mix|r18>", "热切换当前会话内容分级模式", False),
+                ("/色图开关", "/涩图开关", "<开|关> [色图|本子]", "按会话独立开关插件或指定模块", False),
+                ("/色图重置冷却", "", "[数据源名]", "手动解除异常数据源的自动冷却", False),
             ],
         ),
     ]
@@ -407,12 +408,15 @@ def format_help_menu_text(
     policy: Optional[SessionPolicy] = None,
 ) -> str:
     mode_label = (policy.rating_mode if policy else settings.default_rating_mode).upper()
-    lines = [f"{PLUGIN_DISPLAY_NAME} {_MENU_VERSION}  [当前会话模式: {mode_label}]"]
+    lines = [f"{PLUGIN_DISPLAY_NAME} {_MENU_VERSION}  [模式: {mode_label}]"]
     for title, _, items in _menu_sections(settings):
         lines.append(f"\n【{title}】")
-        for cmd, desc in items:
-            lines.append(f"• {cmd} — {desc}")
-    lines.append("\n快捷示例：/色图 3 碧蓝档案 · /搜本子 明日方舟 · /jm 422866 · /本子 白丝")
+        for primary, aliases, args, desc, disabled in items:
+            alias_part = f" ({aliases})" if aliases else ""
+            arg_part = f" {args}" if args else ""
+            off_part = " [已关]" if disabled else ""
+            lines.append(f"• {primary}{alias_part}{arg_part}{off_part} — {desc}")
+    lines.append("\n快捷示例：/色图 3 碧蓝档案 · /搜本子 明日方舟 · /jm 422866")
     return "\n".join(lines)
 
 
@@ -422,76 +426,105 @@ def render_help_menu(
     custom_font_path: str = "",
 ) -> bytes:
     fp = custom_font_path or settings.font_path
-    title_font = load_font(34, bold=True, custom_path=fp)
-    sub_font = load_font(17, bold=False, custom_path=fp)
-    sec_font = load_font(22, bold=True, custom_path=fp)
-    cmd_font = load_font(17, bold=True, custom_path=fp)
+    title_font = load_font(30, bold=True, custom_path=fp)
+    sec_font = load_font(20, bold=True, custom_path=fp)
+    cmd_font = load_font(18, bold=True, custom_path=fp)
+    alias_font = load_font(15, bold=False, custom_path=fp)
+    args_font = load_font(15, bold=False, custom_path=fp)
     desc_font = load_font(15, bold=False, custom_path=fp)
+    footer_font = load_font(16, bold=False, custom_path=fp)
 
     sections = _menu_sections(settings)
-    width = 980
-    pad = 28
-    gap = 18
-    col_w = (width - pad * 2 - gap) // 2
-    header_h = 132
-    row_pairs = [(sections[0], sections[1]), (sections[2], sections[3])]
-    pair_heights = [64 + max(len(a[2]), len(b[2])) * 58 + 16 for a, b in row_pairs]
-    footer_h = 52
-    height = header_h + sum(pair_heights) + gap * len(row_pairs) + footer_h + 22
+    width = 780
+    pad = 24
+    inner_w = width - pad * 2
+    header_h = 96
+    sec_header_h = 46
+    row_h = 68
+    row_gap = 8
+    sec_gap = 16
+    footer_h = 48
+
+    sec_heights = [
+        sec_header_h + len(items) * row_h + max(0, len(items) - 1) * row_gap + 18
+        for _, _, items in sections
+    ]
+    height = 20 + header_h + 16 + sum(sec_heights) + sec_gap * len(sections) + footer_h + 20
 
     img = Image.new("RGBA", (width, height), (14, 18, 29, 255))
-    draw = ImageDraw.Draw(img)
 
-    # Subtle ambient top highlight gradient composited properly on separate overlay
-    glow = Image.new("RGBA", (width, min(220, height)), (0, 0, 0, 0))
-    glow_draw = ImageDraw.Draw(glow)
-    glow_h = glow.height
-    for y in range(glow_h):
-        alpha = int(34 * (1.0 - y / max(1, glow_h)))
-        glow_draw.line((0, y, width, y), fill=(88, 134, 255, alpha))
+    # Seamless dual-tone ambient wash (sky-blue left + sakura-pink right) via Gaussian-blurred radial glow
+    glow_small = Image.new("RGBA", (156, 56), (0, 0, 0, 0))
+    gs_draw = ImageDraw.Draw(glow_small)
+    gs_draw.ellipse((-18, -28, 102, 42), fill=(91, 164, 212, 42))
+    gs_draw.ellipse((62, -26, 178, 40), fill=(244, 122, 166, 30))
+    glow = glow_small.filter(ImageFilter.GaussianBlur(radius=14)).resize(
+        (width, min(280, height)), Image.Resampling.BICUBIC
+    )
     img.alpha_composite(glow, (0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Header card
+    # Header card (minimal & pure: logo + title + mode/version pills, zero config clutter)
+    hx0, hy0, hx1, hy1 = pad, 20, width - pad, 20 + header_h
     draw.rounded_rectangle(
-        (pad, 20, width - pad, header_h - 6),
+        (hx0, hy0, hx1, hy1),
         radius=16,
-        fill=(22, 28, 44, 255),
-        outline=(64, 82, 122, 255),
+        fill=(22, 27, 41, 245),
+        outline=(60, 76, 112, 255),
         width=2,
     )
-    draw.line((pad + 24, 21, pad + 340, 21), fill=(124, 199, 255, 255), width=3)
-    draw.text((pad + 24, 34), PLUGIN_DISPLAY_NAME, font=title_font, fill=(246, 248, 255, 255))
+    # Subtle accent hairline along top edge
+    draw.rounded_rectangle((hx0 + 24, hy0, hx0 + 220, hy0 + 3), radius=2, fill=(124, 199, 255, 255))
+
+    logo_img = _load_rounded_logo(58)
+    title_x = hx0 + 20
+    if logo_img is not None:
+        lx, ly = hx0 + 18, hy0 + (header_h - 58) // 2
+        draw.rounded_rectangle(
+            (lx - 2, ly - 2, lx + 60, ly + 60),
+            radius=15,
+            outline=(104, 146, 208, 200),
+            width=2,
+        )
+        img.alpha_composite(logo_img, (lx, ly))
+        title_x = lx + 74
+
+    draw.text((title_x, hy0 + 20), PLUGIN_DISPLAY_NAME, font=title_font, fill=(246, 249, 255, 255))
+    draw.text((title_x + 2, hy0 + 58), "斜杠指令速查", font=alias_font, fill=(148, 166, 198, 255))
 
     mode_str = (policy.rating_mode if policy else settings.default_rating_mode).upper()
     mode_colors = {
-        "SFW": ((28, 72, 56, 255), (123, 227, 181, 255)),
-        "MIX": ((74, 58, 26, 255), (255, 208, 128, 255)),
-        "R18": ((86, 32, 54, 255), (255, 138, 182, 255)),
+        "SFW": ((24, 66, 52, 255), (108, 224, 174, 255)),
+        "MIX": ((72, 54, 24, 255), (248, 198, 112, 255)),
+        "R18": ((82, 30, 52, 255), (248, 134, 178, 255)),
     }
     pill_bg, pill_fg = mode_colors.get(mode_str, mode_colors["SFW"])
 
-    # Version pill + mode pill
+    # Right capsules (Mode + Version)
+    py0 = hy0 + (header_h - 34) // 2
+    ver_x0, ver_x1 = hx1 - 102, hx1 - 18
     draw.rounded_rectangle(
-        (width - pad - 110, 34, width - pad - 20, 68),
+        (ver_x0, py0, ver_x1, py0 + 34),
         radius=10,
-        fill=(36, 46, 72, 255),
-        outline=(124, 199, 255, 255),
+        fill=(32, 42, 64, 255),
+        outline=(114, 184, 242, 220),
         width=1,
     )
     draw_supersampled_badge_text(
         img,
-        (width - pad - 65, 51),
+        ((ver_x0 + ver_x1) // 2, py0 + 17),
         _MENU_VERSION,
-        base_size=16,
-        fill=(186, 226, 255, 255),
+        base_size=15,
+        fill=(196, 232, 255, 255),
         stroke_fill=(12, 16, 28, 255),
-        stroke_width=1.4,
+        stroke_width=1.2,
         auto_shrink=False,
         custom_font_path=fp,
     )
+
+    mode_x0, mode_x1 = ver_x0 - 118, ver_x0 - 10
     draw.rounded_rectangle(
-        (width - pad - 242, 34, width - pad - 122, 68),
+        (mode_x0, py0, mode_x1, py0 + 34),
         radius=10,
         fill=pill_bg,
         outline=pill_fg,
@@ -499,68 +532,126 @@ def render_help_menu(
     )
     draw_supersampled_badge_text(
         img,
-        (width - pad - 182, 51),
+        ((mode_x0 + mode_x1) // 2, py0 + 17),
         f"模式:{mode_str}",
-        base_size=15,
+        base_size=14,
         fill=pill_fg,
         stroke_fill=(12, 16, 28, 255),
-        stroke_width=1.3,
+        stroke_width=1.2,
         auto_shrink=False,
         custom_font_path=fp,
     )
 
-    subtitle = (
-        f"色图源: {settings.setu_api_type.upper()}  ·  "
-        f"本子格式: {settings.doujinshi_format.upper()}"
-        f"{'(加密)' if settings.doujinshi_password else ''}  ·  "
-        f"撤回: {settings.auto_revoke_delay}s"
-    )
-    draw.text((pad + 26, 86), subtitle, font=sub_font, fill=(166, 182, 212, 255))
+    # Pure `/` command sections
+    y = hy1 + 16
+    for (sec_title, accent_rgb, items), card_h in zip(sections, sec_heights):
+        accent_rgba = (*accent_rgb, 255)
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + card_h),
+            radius=15,
+            fill=(20, 25, 38, 248),
+            outline=(48, 60, 88, 255),
+            width=1,
+        )
+        # Section header bar
+        draw.rounded_rectangle((pad + 16, y + 14, pad + 21, y + 36), radius=3, fill=accent_rgba)
+        draw.text((pad + 31, y + 13), sec_title, font=sec_font, fill=accent_rgba)
+        count_txt = f"{len(items)} 条指令"
+        draw.text(
+            (width - pad - 18, y + 17),
+            count_txt,
+            font=alias_font,
+            anchor="ra",
+            fill=(126, 142, 174, 255),
+        )
 
-    y = header_h + 12
-    for (left_sec, right_sec), card_h in zip(row_pairs, pair_heights):
-        for col_idx, sec in enumerate((left_sec, right_sec)):
-            cx = pad + col_idx * (col_w + gap)
-            title, accent_hex, items = sec
+        ry = y + sec_header_h
+        pill_fill = (accent_rgb[0] // 5 + 14, accent_rgb[1] // 5 + 16, accent_rgb[2] // 5 + 24, 255)
+        pill_outline = (*accent_rgb, 170)
+
+        for idx, (primary, aliases, args, desc, disabled) in enumerate(items):
+            rx0, rx1 = pad + 14, width - pad - 14
+            row_fill = (25, 31, 48, 255) if idx % 2 == 0 else (22, 28, 43, 255)
             draw.rounded_rectangle(
-                (cx, y, cx + col_w, y + card_h),
-                radius=14,
-                fill=(20, 26, 40, 255),
-                outline=(48, 60, 90, 255),
+                (rx0, ry, rx1, ry + row_h),
+                radius=11,
+                fill=row_fill,
+                outline=(40, 50, 74, 255),
                 width=1,
             )
+
+            # Primary `/cmd` capsule
+            cmd_w = int(math.ceil(draw.textlength(primary, font=cmd_font))) + 20
+            cx0, cy0 = rx0 + 12, ry + 9
             draw.rounded_rectangle(
-                (cx + 16, y + 18, cx + 22, y + 44),
-                radius=3,
-                fill=accent_hex,
+                (cx0, cy0, cx0 + cmd_w, cy0 + 27),
+                radius=8,
+                fill=pill_fill,
+                outline=pill_outline,
+                width=1,
             )
-            draw.text((cx + 32, y + 17), title, font=sec_font, fill=accent_hex)
-            draw.line((cx + 16, y + 54, cx + col_w - 16, y + 54), fill=(42, 52, 78, 255), width=1)
+            draw.text(
+                (cx0 + cmd_w // 2, cy0 + 14),
+                primary,
+                font=cmd_font,
+                anchor="mm",
+                fill=(248, 251, 255, 255),
+            )
 
-            iy = y + 66
-            for cmd, desc in items:
-                cmd_fit = fit_text(draw, cmd, cmd_font, col_w - 34)
-                desc_fit = fit_text(draw, desc, desc_font, col_w - 34)
-                draw.text((cx + 18, iy), cmd_fit, font=cmd_font, fill=(238, 243, 255, 255))
-                draw.text((cx + 18, iy + 24), desc_fit, font=desc_font, fill=(154, 168, 198, 255))
-                iy += 58
-        y += card_h + gap
+            cursor_x = cx0 + cmd_w + 10
+            max_right = rx1 - (72 if disabled else 14)
 
-    # Footer bar
+            # Short aliases next to primary command
+            if aliases and cursor_x < max_right - 40:
+                alias_fit = fit_text(draw, aliases, alias_font, max_right - cursor_x)
+                draw.text((cursor_x, cy0 + 5), alias_fit, font=alias_font, fill=(146, 164, 196, 255))
+                cursor_x += int(math.ceil(draw.textlength(alias_fit, font=alias_font))) + 12
+
+            # Argument syntax token in cool mint-cyan
+            if args and cursor_x < max_right - 40:
+                args_fit = fit_text(draw, args, args_font, max_right - cursor_x)
+                draw.text((cursor_x, cy0 + 5), args_fit, font=args_font, fill=(138, 224, 212, 255))
+
+            # Optional [已关] badge on far right
+            if disabled:
+                bx0, bx1 = rx1 - 64, rx1 - 12
+                draw.rounded_rectangle(
+                    (bx0, cy0 + 2, bx1, cy0 + 25),
+                    radius=7,
+                    fill=(76, 28, 44, 255),
+                    outline=(244, 114, 146, 220),
+                    width=1,
+                )
+                draw.text(
+                    ((bx0 + bx1) // 2, cy0 + 13),
+                    "已关",
+                    font=alias_font,
+                    anchor="mm",
+                    fill=(255, 168, 192, 255),
+                )
+
+            # Crisp one-line description underneath
+            desc_fit = fit_text(draw, desc, desc_font, rx1 - rx0 - 26)
+            draw.text((rx0 + 14, ry + 42), desc_fit, font=desc_font, fill=(182, 196, 222, 255))
+
+            ry += row_h + row_gap
+        y += card_h + sec_gap
+
+    # Minimal 1-line pure `/` example footer
     draw.rounded_rectangle(
-        (pad, y, width - pad, y + footer_h - 6),
+        (pad, y, width - pad, y + footer_h),
         radius=12,
-        fill=(22, 28, 44, 255),
-        outline=(48, 60, 90, 255),
+        fill=(22, 27, 41, 248),
+        outline=(50, 64, 96, 255),
         width=1,
     )
-    footer_tip = "示例：/色图 3 碧蓝档案  ·  /搜本子 明日方舟  ·  /jm 422866  ·  /色图状态"
+    footer_tip = "快捷示例：/色图 3 碧蓝档案  ·  /搜本子 明日方舟  ·  /jm 422866"
     draw.text(
-        (width // 2, y + (footer_h - 6) // 2),
+        (width // 2, y + footer_h // 2),
         footer_tip,
-        font=sub_font,
+        font=footer_font,
         anchor="mm",
-        fill=(186, 200, 228, 255),
+        fill=(186, 204, 234, 255),
     )
 
     buf = BytesIO()
