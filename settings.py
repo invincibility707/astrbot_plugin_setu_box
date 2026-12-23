@@ -10,7 +10,7 @@ from .models import CustomDoujinshiApi, CustomSetuApi
 
 PLUGIN_ID = "astrbot_plugin_setu_box"
 PLUGIN_DISPLAY_NAME = "涩图本子盒子"
-PLUGIN_VERSION = "v1.0.4"
+PLUGIN_VERSION = "v1.0.5"
 DEFAULT_ATRI_API_URL = "https://api.atri.rodeo/v1/doujinshi/random"
 
 DEFAULT_TAG_ALIASES: Dict[str, str] = {

@@ -23,7 +23,7 @@
         <div class="brand-text">
           <div class="title-row">
             <h1 id="plugin-title">涩图本子盒子</h1>
-            <span id="version-pill" class="badge badge-accent">v1.0.4</span>
+            <span id="version-pill" class="badge badge-accent">v1.0.5</span>
             <span id="conn-badge" class="badge badge-muted">
               <span class="pulse-dot" aria-hidden="true"></span>
               <span id="conn-label">连接中</span>
@@ -123,6 +123,7 @@
                       <th>总开关</th>
                       <th>内容分级</th>
                       <th>模块授权</th>
+                      <th>是否自动撤回</th>
                       <th>防风控覆盖</th>
                       <th>备注</th>
                       <th>操作</th>
@@ -338,8 +339,16 @@
           </select>
         </label>
         <label class="field">
+          <span>是否自动撤回</span>
+          <select id="sess-auto-revoke">
+            <option value="inherit">跟随全局默认</option>
+            <option value="true">强制开启自动撤回</option>
+            <option value="false">强制关闭自动撤回</option>
+          </select>
+        </label>
+        <label class="field">
           <span>自动撤回延迟覆盖（秒）</span>
-          <input type="number" id="sess-revoke" min="0" max="86400" placeholder="留空跟随全局">
+          <input type="number" id="sess-revoke" min="0" max="86400" placeholder="留空跟随全局（强制开且全局0时默认120s）">
         </label>
         <label class="field span-2">
           <span>备注</span>

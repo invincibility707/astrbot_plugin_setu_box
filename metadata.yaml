@@ -6,7 +6,7 @@ desc: |
   - 色图模块：内置 Lolicon v2（支持 Pixiv 反代）、SexNyan v2 与自定义 JSON API，支持多源混排、单源异常自动冷却、直发/合并转发自适应、R18 DOCX 文档防风控封装、可选防哈希微扰与持久化自动撤回；
   - 本子模块：内置 Atri 随机本子 API、纯异步 JM（禁漫）车牌直取与关键词搜本（含拼图自动切片还原与多域名故障切换）及自定义本子 API，支持 PDF/ZIP 双格式输出、可选密码加密、页数/体积上限与自适应画质压缩；
   - 治理与体验：默认全局 SFW、群内管理员热切换会话分级与黑白名单、模块独立冷却与每日配额、内置违禁词硬过滤与标签别名映射、Pillow 图形化帮助菜单与搜本选本卡片、锚定自然语言触发、可选 LLM 工具与 AstrBot 原生 Plugin Pages 网页控制台。
-version: v1.0.4
+version: v1.0.5
 author: 基米
 repo: https://github.com/invincibility707/astrbot_plugin_setu_box
 category: entertainment

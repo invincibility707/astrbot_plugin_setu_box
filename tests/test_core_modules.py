@@ -287,6 +287,49 @@ class TestPackagerAndGovernanceStore(unittest.TestCase):
             self.assertEqual(store2.get_recent_dedup_keys("group_1"), {"k1", "k2"})
             store2.close()
 
+    def test_legacy_sqlite_migration_adds_auto_revoke_override(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE session_policies (
+                    session_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    rating_mode TEXT NOT NULL DEFAULT 'sfw',
+                    allow_setu INTEGER NOT NULL DEFAULT 1,
+                    allow_doujinshi INTEGER NOT NULL DEFAULT 1,
+                    r18_docx_override INTEGER,
+                    delivery_mode_override TEXT,
+                    auto_revoke_delay_override INTEGER,
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO session_policies (session_id, rating_mode, auto_revoke_delay_override, note) VALUES (?, ?, ?, ?)",
+                ("legacy_group", "mix", 90, "old row"),
+            )
+            conn.commit()
+            conn.close()
+
+            store = GovernanceStore(db_path)
+            loaded = store.get_session_policy("legacy_group")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.rating_mode, "mix")
+            self.assertIsNone(loaded.auto_revoke_override)
+            self.assertEqual(loaded.auto_revoke_delay_override, 90)
+
+            loaded.auto_revoke_override = False
+            store.upsert_session_policy(loaded)
+            reloaded = store.get_session_policy("legacy_group")
+            self.assertFalse(reloaded.auto_revoke_override)
+            self.assertEqual(reloaded.auto_revoke_delay_override, 90)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

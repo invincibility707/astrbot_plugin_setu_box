@@ -414,6 +414,38 @@ class TestPluginE2EAndCompliance(unittest.IsolatedAsyncioTestCase):
         # Confirm unsupported stream capability was cached to avoid re-probing
         self.assertFalse(self.plugin._stream_upload_supported.get("aiocqhttp", True))
 
+    async def test_session_tri_state_auto_revoke_override_and_fallback(self):
+        """Verify inherit / force-on (with 120s fallback when global=0) / force-off preserving delay."""
+        # Upsert via Dashboard API with force-off while keeping a saved delay of 45s
+        res_off = await self.plugin.dashboard.handle_session_upsert(
+            {
+                "session_id": "aiocqhttp:GroupMessage:33333",
+                "rating_mode": "mix",
+                "auto_revoke_override": False,
+                "auto_revoke_delay_override": 45,
+            }
+        )
+        self.assertEqual(res_off["status"], "ok")
+        pol = self.plugin.store.get_session_policy("aiocqhttp:GroupMessage:33333")
+        self.assertFalse(pol.auto_revoke_override)
+        self.assertEqual(pol.auto_revoke_delay_override, 45)
+        self.assertEqual(self.plugin._effective_revoke_delay(pol, "setu"), 0)
+        self.assertEqual(self.plugin._effective_revoke_delay(pol, "doujinshi"), 0)
+
+        # Toggle back to force-on -> reuses preserved 45s delay!
+        pol.auto_revoke_override = True
+        self.assertEqual(self.plugin._effective_revoke_delay(pol, "setu"), 45)
+
+        # Force-on without custom delay when global auto_revoke_delay == 0 -> falls back to 120s!
+        self.plugin.settings.auto_revoke_delay = 0
+        self.plugin.settings.auto_revoke_setu = False
+        pol.auto_revoke_delay_override = None
+        self.assertEqual(self.plugin._effective_revoke_delay(pol, "setu"), 120)
+
+        # Inherit global when global delay == 0 -> returns 0
+        pol.auto_revoke_override = None
+        self.assertEqual(self.plugin._effective_revoke_delay(pol, "setu"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

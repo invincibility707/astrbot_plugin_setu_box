@@ -90,6 +90,7 @@ class SessionPolicy:
     allow_doujinshi: bool = True
     r18_docx_override: Optional[bool] = None
     delivery_mode_override: Optional[str] = None  # auto | direct | forward
+    auto_revoke_override: Optional[bool] = None  # None=inherit | True=force on | False=force off
     auto_revoke_delay_override: Optional[int] = None
     note: str = ""
     updated_at: float = 0.0
@@ -103,6 +104,7 @@ class SessionPolicy:
             "allow_doujinshi": self.allow_doujinshi,
             "r18_docx_override": self.r18_docx_override,
             "delivery_mode_override": self.delivery_mode_override,
+            "auto_revoke_override": self.auto_revoke_override,
             "auto_revoke_delay_override": self.auto_revoke_delay_override,
             "note": self.note,
             "updated_at": self.updated_at,

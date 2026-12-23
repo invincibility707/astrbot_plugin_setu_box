@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.5
+- **「会话分级与权限策略」新增「是否自动撤回」三态选项**：
+  - `SessionPolicy` 与 SQLite 新增 `auto_revoke_override`（支持**跟随全局 / 强制开启 / 强制关闭**），老库自动执行 `ALTER TABLE` 无痛迁移，关闭撤回时不丢失已配置的延迟秒数。
+  - 当会话选择「强制开启」且未设延迟、全局延迟为 `0` 时自动兜底 `120s`；控制台表格新增可一键热切换的「是否自动撤回」胶囊列，新增/编辑弹窗同步增加三态选择器。
+
 ## v1.0.4
 - **修复 Docker 跨容器部署（SnowLuma / NapCat + AstrBot）发送本子 PDF/ZIP 与 R18 DOCX 报 `ENOENT: realpath` 异常**：
   - 为 OneBot（`aiocqhttp`）新增三级跨容器自适应文件传输链路：优先通过 **`upload_file_stream` 128 KiB 分片流式上传**（携带 `stream_id`、`chunk_data`、`chunk_index`、`total_chunks`、`expected_sha256`、`is_complete=True`），落盘至协议端容器后使用返回的 `file_path` 投递群/私聊文件，彻底消除共享目录依赖。

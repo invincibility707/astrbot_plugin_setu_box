@@ -209,6 +209,15 @@ class SetuBoxPlugin(Star):
             self._cooldowns[(kind, user_id)] = time.monotonic() + cd_seconds
 
     def _effective_revoke_delay(self, policy: SessionPolicy, target_type: str) -> int:
+        # Tri-state per-session override: False=force off, True=force on (120s fallback), None=inherit global
+        if policy.auto_revoke_override is False:
+            return 0
+        if policy.auto_revoke_override is True:
+            if policy.auto_revoke_delay_override is not None and int(policy.auto_revoke_delay_override) > 0:
+                return int(policy.auto_revoke_delay_override)
+            global_delay = max(0, int(self.settings.auto_revoke_delay))
+            return global_delay if global_delay > 0 else 120
+
         if target_type == "setu" and not self.settings.auto_revoke_setu:
             return 0
         if target_type == "doujinshi" and not self.settings.auto_revoke_doujinshi:

@@ -51,6 +51,7 @@ class GovernanceStore:
                     allow_doujinshi INTEGER NOT NULL DEFAULT 1,
                     r18_docx_override INTEGER,
                     delivery_mode_override TEXT,
+                    auto_revoke_override INTEGER,
                     auto_revoke_delay_override INTEGER,
                     note TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL DEFAULT 0
@@ -93,6 +94,13 @@ class GovernanceStore:
                 CREATE INDEX IF NOT EXISTS idx_recent_session ON recent_sent(session_id, sent_at DESC);
                 """
             )
+            # Seamless schema migration for pre-v1.0.5 SQLite databases
+            cols = {
+                str(r["name"])
+                for r in cur.execute("PRAGMA table_info(session_policies)").fetchall()
+            }
+            if "auto_revoke_override" not in cols:
+                cur.execute("ALTER TABLE session_policies ADD COLUMN auto_revoke_override INTEGER")
             self._conn.commit()
 
     def close(self) -> None:
@@ -114,6 +122,9 @@ class GovernanceStore:
             allow_doujinshi=bool(row["allow_doujinshi"]),
             r18_docx_override=None if row["r18_docx_override"] is None else bool(row["r18_docx_override"]),
             delivery_mode_override=row["delivery_mode_override"],
+            auto_revoke_override=(
+                None if row["auto_revoke_override"] is None else bool(row["auto_revoke_override"])
+            ),
             auto_revoke_delay_override=row["auto_revoke_delay_override"],
             note=str(row["note"] or ""),
             updated_at=float(row["updated_at"] or 0.0),
@@ -149,9 +160,9 @@ class GovernanceStore:
                 """
                 INSERT INTO session_policies (
                     session_id, enabled, rating_mode, allow_setu, allow_doujinshi,
-                    r18_docx_override, delivery_mode_override, auto_revoke_delay_override,
-                    note, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    r18_docx_override, delivery_mode_override, auto_revoke_override,
+                    auto_revoke_delay_override, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     enabled = excluded.enabled,
                     rating_mode = excluded.rating_mode,
@@ -159,6 +170,7 @@ class GovernanceStore:
                     allow_doujinshi = excluded.allow_doujinshi,
                     r18_docx_override = excluded.r18_docx_override,
                     delivery_mode_override = excluded.delivery_mode_override,
+                    auto_revoke_override = excluded.auto_revoke_override,
                     auto_revoke_delay_override = excluded.auto_revoke_delay_override,
                     note = excluded.note,
                     updated_at = excluded.updated_at
@@ -171,6 +183,7 @@ class GovernanceStore:
                     int(policy.allow_doujinshi),
                     None if policy.r18_docx_override is None else int(policy.r18_docx_override),
                     policy.delivery_mode_override,
+                    None if policy.auto_revoke_override is None else int(policy.auto_revoke_override),
                     policy.auto_revoke_delay_override,
                     policy.note,
                     now,

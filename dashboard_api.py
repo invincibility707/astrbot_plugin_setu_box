@@ -221,8 +221,22 @@ class DashboardApiController:
         if delivery and delivery not in VALID_DELIVERY_MODES:
             delivery = None
 
-        r18_docx_raw = body.get("r18_docx_override")
-        r18_docx: Optional[bool] = None if r18_docx_raw in (None, "", "inherit") else bool(r18_docx_raw)
+        def _parse_tri_bool(raw_val: Any) -> Optional[bool]:
+            if raw_val in (None, "", "inherit"):
+                return None
+            if isinstance(raw_val, bool):
+                return raw_val
+            if isinstance(raw_val, (int, float)):
+                return bool(raw_val)
+            low = str(raw_val).strip().lower()
+            if low in {"true", "1", "yes", "on"}:
+                return True
+            if low in {"false", "0", "no", "off"}:
+                return False
+            return None
+
+        r18_docx: Optional[bool] = _parse_tri_bool(body.get("r18_docx_override"))
+        auto_revoke: Optional[bool] = _parse_tri_bool(body.get("auto_revoke_override"))
 
         delay_raw = body.get("auto_revoke_delay_override")
         delay_val: Optional[int] = None
@@ -240,6 +254,7 @@ class DashboardApiController:
             allow_doujinshi=bool(body.get("allow_doujinshi", True)),
             r18_docx_override=r18_docx,
             delivery_mode_override=delivery,
+            auto_revoke_override=auto_revoke,
             auto_revoke_delay_override=delay_val,
             note=str(body.get("note") or "")[:120],
         )

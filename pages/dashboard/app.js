@@ -221,7 +221,7 @@
     const setuApis = state.custom_setu_apis || [];
     const djApis = state.custom_doujinshi_apis || [];
 
-    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.4";
+    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.5";
     document.getElementById("kpi-rating").textContent = String(settings.default_rating_mode || "sfw").toUpperCase();
     document.getElementById("kpi-sessions").textContent = String(sessions.length);
     document.getElementById("kpi-cooling").textContent = String(sources.filter((s) => s.cooling_down).length);
@@ -258,20 +258,40 @@
 
     if (!list.length) {
       tbody.innerHTML =
-        '<tr><td colspan="7" class="empty-cell">暂无匹配的会话覆盖策略，点击右上角「+ 新增会话策略」快速配置</td></tr>';
+        '<tr><td colspan="8" class="empty-cell">暂无匹配的会话覆盖策略，点击右上角「+ 新增会话策略」快速配置</td></tr>';
       return;
     }
+
+    const globalDelay = Number((state.settings && state.settings.auto_revoke_delay) || 0);
+    const globalRevokeOn = globalDelay > 0 && Boolean(
+      (state.settings && state.settings.auto_revoke_setu) || (state.settings && state.settings.auto_revoke_doujinshi)
+    );
 
     tbody.innerHTML = list
       .map((s) => {
         const sid = esc(s.session_id);
         const mode = String(s.rating_mode || "sfw").toLowerCase();
+        const revState = s.auto_revoke_override;
+        const effDelay =
+          s.auto_revoke_delay_override !== null && s.auto_revoke_delay_override !== undefined && Number(s.auto_revoke_delay_override) > 0
+            ? Number(s.auto_revoke_delay_override)
+            : (globalDelay > 0 ? globalDelay : 120);
+        let revClass = "is-inherit";
+        let revLabel = globalRevokeOn ? `跟随全局 (${globalDelay}s)` : "跟随全局 (关)";
+        if (revState === true) {
+          revClass = "is-on";
+          revLabel = `开启 (${effDelay}s)`;
+        } else if (revState === false) {
+          revClass = "is-off";
+          revLabel = "已关闭";
+        }
+
         const overrides =
           [
             s.delivery_mode_override ? `发送:${s.delivery_mode_override}` : "",
             s.r18_docx_override === true ? "DOCX:开" : s.r18_docx_override === false ? "DOCX:关" : "",
             s.auto_revoke_delay_override !== null && s.auto_revoke_delay_override !== undefined
-              ? `撤回:${s.auto_revoke_delay_override}s`
+              ? `延迟:${s.auto_revoke_delay_override}s`
               : "",
           ]
             .filter(Boolean)
@@ -296,6 +316,11 @@
               <button type="button" class="inline-toggle ${s.allow_setu ? "is-on" : "is-off"}" data-toggle-field="allow_setu" data-sid="${sid}">色图 ${s.allow_setu ? "✓" : "✕"}</button>
               <button type="button" class="inline-toggle ${s.allow_doujinshi ? "is-on" : "is-off"}" data-toggle-field="allow_doujinshi" data-sid="${sid}">本子 ${s.allow_doujinshi ? "✓" : "✕"}</button>
             </div>
+          </td>
+          <td>
+            <button type="button" class="inline-toggle ${revClass}" data-toggle-revoke="${sid}" title="点击快速切换自动撤回开关（编辑弹窗可还原跟随全局）">
+              ${esc(revLabel)}
+            </button>
           </td>
           <td>${esc(overrides)}</td>
           <td>${esc(s.note || "—")}</td>
@@ -460,15 +485,27 @@
       existing && existing.r18_docx_override !== null && existing.r18_docx_override !== undefined
         ? String(existing.r18_docx_override)
         : "inherit";
+    const autoRevSel = document.getElementById("sess-auto-revoke");
+    autoRevSel.value =
+      existing && existing.auto_revoke_override !== null && existing.auto_revoke_override !== undefined
+        ? String(existing.auto_revoke_override)
+        : "inherit";
     document.getElementById("sess-revoke").value =
       existing && existing.auto_revoke_delay_override !== null && existing.auto_revoke_delay_override !== undefined
         ? String(existing.auto_revoke_delay_override)
         : "";
+    syncRevokeDelayDim();
     document.getElementById("sess-note").value = (existing && existing.note) || "";
     document.getElementById("sess-enabled").checked = existing ? Boolean(existing.enabled) : true;
     document.getElementById("sess-allow-setu").checked = existing ? Boolean(existing.allow_setu) : true;
     document.getElementById("sess-allow-dj").checked = existing ? Boolean(existing.allow_doujinshi) : true;
     dlg.showModal();
+  }
+
+  function syncRevokeDelayDim() {
+    const sel = document.getElementById("sess-auto-revoke");
+    const delayField = document.getElementById("sess-revoke")?.closest(".field");
+    if (delayField) delayField.classList.toggle("is-dimmed", sel.value === "false");
   }
 
   function openApiDialog(kind, editIndex = -1) {
@@ -563,16 +600,20 @@
       renderSessionsTable();
     });
 
+    document.getElementById("sess-auto-revoke").addEventListener("change", syncRevokeDelayDim);
+
     // Session modal form submit
     document.getElementById("session-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const docxVal = document.getElementById("sess-docx").value;
+      const autoRevVal = document.getElementById("sess-auto-revoke").value;
       const revokeRaw = document.getElementById("sess-revoke").value.trim();
       const payload = {
         session_id: document.getElementById("sess-id").value.trim(),
         rating_mode: document.getElementById("sess-rating").value,
         delivery_mode_override: document.getElementById("sess-delivery").value || null,
         r18_docx_override: docxVal === "inherit" ? null : docxVal === "true",
+        auto_revoke_override: autoRevVal === "inherit" ? null : autoRevVal === "true",
         auto_revoke_delay_override: revokeRaw === "" ? null : Number(revokeRaw),
         note: document.getElementById("sess-note").value.trim(),
         enabled: document.getElementById("sess-enabled").checked,
@@ -586,6 +627,27 @@
     // Sessions table inline quick actions
     const sessTbody = document.getElementById("sessions-tbody");
     sessTbody.addEventListener("click", async (ev) => {
+      const revBtn = ev.target.closest("[data-toggle-revoke]");
+      if (revBtn) {
+        const sid = revBtn.getAttribute("data-toggle-revoke");
+        const found = (state.sessions || []).find((s) => s.session_id === sid);
+        if (found) {
+          const globalDelay = Number((state.settings && state.settings.auto_revoke_delay) || 0);
+          const globalOn = globalDelay > 0 && Boolean(
+            (state.settings && state.settings.auto_revoke_setu) || (state.settings && state.settings.auto_revoke_doujinshi)
+          );
+          const curEffective = found.auto_revoke_override === null || found.auto_revoke_override === undefined
+            ? globalOn
+            : Boolean(found.auto_revoke_override);
+          const nextVal = !curEffective;
+          await saveSessionPayload(
+            { ...found, auto_revoke_override: nextVal },
+            `已将 ${sid} 自动撤回设为：${nextVal ? "开启" : "关闭"}`
+          );
+        }
+        return;
+      }
+
       const toggleBtn = ev.target.closest("[data-toggle-field]");
       if (toggleBtn) {
         const sid = toggleBtn.getAttribute("data-sid");
