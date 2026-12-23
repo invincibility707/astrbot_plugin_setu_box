@@ -221,7 +221,7 @@
     const setuApis = state.custom_setu_apis || [];
     const djApis = state.custom_doujinshi_apis || [];
 
-    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.1";
+    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.2";
     document.getElementById("kpi-rating").textContent = String(settings.default_rating_mode || "sfw").toUpperCase();
     document.getElementById("kpi-sessions").textContent = String(sessions.length);
     document.getElementById("kpi-cooling").textContent = String(sources.filter((s) => s.cooling_down).length);
@@ -520,8 +520,10 @@
       await apiPost("session/upsert", payload);
       showToast(toastText);
       await refreshAll(true);
+      return true;
     } catch (err) {
       showToast(`保存会话策略失败：${err.message}`, true);
+      return false;
     }
   }
 
@@ -530,8 +532,10 @@
       await apiPost("custom_apis/save", partial);
       showToast(toastText);
       await refreshAll(true);
+      return true;
     } catch (err) {
       showToast(`保存失败：${err.message}`, true);
+      return false;
     }
   }
 
@@ -575,8 +579,8 @@
         allow_setu: document.getElementById("sess-allow-setu").checked,
         allow_doujinshi: document.getElementById("sess-allow-dj").checked,
       };
-      await saveSessionPayload(payload, `已保存会话策略：${payload.session_id}`);
-      document.getElementById("session-dialog").close();
+      const ok = await saveSessionPayload(payload, `已保存会话策略：${payload.session_id}`);
+      if (ok) document.getElementById("session-dialog").close();
     });
 
     // Sessions table inline quick actions
@@ -725,8 +729,8 @@
       if (editIdx >= 0) list[editIdx] = item;
       else list.push(item);
 
-      await saveCustomApis({ [key]: list }, `已保存自定义数据源：${item.name}`);
-      document.getElementById("api-dialog").close();
+      const ok = await saveCustomApis({ [key]: list }, `已保存自定义数据源：${item.name}`);
+      if (ok) document.getElementById("api-dialog").close();
     });
 
     document.getElementById("custom-apis-json-form").addEventListener("submit", async (ev) => {

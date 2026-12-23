@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.2
+- **修复控制台 POST 接口请求体为空（`session_id 不能为空`）**：适配 AstrBot v4 官方 `astrbot.api.web.request` / `json_response`（及 Quart `request` / `jsonify` 回退）的零参数上下文代理取参规范，彻底修复新增/编辑会话策略、保存别名/屏蔽词、保存自定义 API、重置冷却与取消撤回任务全部 POST 接口。
+- **优化弹窗提交流程**：会话策略与自定义 API 弹窗仅在后端保存成功后关闭，异常时保留已填内容避免重复输入。
+
 ## v1.0.1
 - **修复控制台点击失效**：修复 CSS Grid 中隐藏 `tabpanel`（`hidden="until-found"`）叠层拦截前 4 个页签输入框与按钮点击的问题。
 - **修复控制台数据拉取报错**：改为 `defer` + `DOMContentLoaded` 后动态解析 AstrBot 注入的 `window.AstrBotPluginView` / `window.AstrBotPluginPage`，彻底解决沙箱内 `Failed to fetch` 问题，并支持实时响应宿主明暗主题切换。

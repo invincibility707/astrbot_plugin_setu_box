@@ -10,7 +10,7 @@ from .models import CustomDoujinshiApi, CustomSetuApi
 
 PLUGIN_ID = "astrbot_plugin_setu_box"
 PLUGIN_DISPLAY_NAME = "涩图本子盒子"
-PLUGIN_VERSION = "v1.0.1"
+PLUGIN_VERSION = "v1.0.2"
 
 DEFAULT_TAG_ALIASES: Dict[str, str] = {
     "ba": "碧蓝档案",

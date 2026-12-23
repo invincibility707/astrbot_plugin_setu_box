@@ -272,6 +272,43 @@ class TestPluginE2EAndCompliance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rst["reset_count"], 1)
         self.assertFalse(self.plugin.http.is_cooling_down("setu:lolicon"))
 
+    async def test_dashboard_zero_arg_astrbot_web_request_proxy(self):
+        """Regression test: AstrBot/Quart invokes register_web_api handlers with 0 args via context proxy."""
+        import sys
+        import types
+
+        web_mod = types.ModuleType("astrbot.api.web")
+
+        class _FakeWebRequest:
+            async def json(self, default=None):
+                return {
+                    "session_id": "aiocqhttp:GroupMessage:909090",
+                    "enabled": True,
+                    "rating_mode": "r18",
+                    "allow_setu": True,
+                    "allow_doujinshi": True,
+                    "note": "代理取参回归测试",
+                }
+
+        web_mod.request = _FakeWebRequest()
+        web_mod.json_response = lambda payload, status=200: {"_http_status": status, **payload}
+        prev = sys.modules.get("astrbot.api.web")
+        sys.modules["astrbot.api.web"] = web_mod
+        try:
+            # Call with ZERO arguments, exactly how AstrBot/Quart invokes it!
+            res = await self.plugin.dashboard.handle_session_upsert()
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["session"]["session_id"], "aiocqhttp:GroupMessage:909090")
+            self.assertEqual(res["session"]["rating_mode"], "r18")
+            saved = self.plugin.store.get_session_policy("aiocqhttp:GroupMessage:909090")
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved.note, "代理取参回归测试")
+        finally:
+            if prev is None:
+                sys.modules.pop("astrbot.api.web", None)
+            else:
+                sys.modules["astrbot.api.web"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,19 @@ from .storage import GovernanceStore
 
 
 def _make_json_response(payload: Dict[str, Any], status: int = 200) -> Any:
-    """Return Quart response if running inside AstrBot WebUI, or raw dict in unit tests."""
+    """Return AstrBot web json_response / Quart jsonify in production, or raw dict in unit tests."""
+    try:
+        from astrbot.api.web import json_response  # type: ignore
+
+        try:
+            return json_response(payload, status=status)
+        except TypeError:
+            try:
+                return json_response(payload, status_code=status)
+            except TypeError:
+                return json_response(payload)
+    except Exception:
+        pass
     try:
         from quart import jsonify  # type: ignore
 
@@ -31,26 +43,98 @@ def _make_json_response(payload: Dict[str, Any], status: int = 200) -> Any:
         return payload
 
 
-async def _read_json_body(request: Any) -> Dict[str, Any]:
-    if request is None:
-        return {}
-    if isinstance(request, dict):
-        return request
-    if hasattr(request, "get_json"):
-        data = await request.get_json(silent=True)
-        return data if isinstance(data, dict) else {}
-    if hasattr(request, "json"):
-        raw = request.json
-        if callable(raw):
-            data = await raw()
-            return data if isinstance(data, dict) else {}
-        return raw if isinstance(raw, dict) else {}
-    if hasattr(request, "data"):
+async def _extract_json_from_object(req: Any) -> Optional[Dict[str, Any]]:
+    """Safely extract JSON dict from an AstrBot web request, Quart request, or mock object."""
+    if req is None:
+        return None
+    if isinstance(req, dict):
+        return req
+
+    # 1. AstrBot v4 official `astrbot.api.web.request`: `await request.json(default={})`
+    json_attr = getattr(req, "json", None)
+    if callable(json_attr):
         try:
-            data = json.loads(request.data)
-            return data if isinstance(data, dict) else {}
+            res = json_attr(default={})
+            if hasattr(res, "__await__"):
+                res = await res
+            if isinstance(res, dict) and res:
+                return res
+        except TypeError:
+            try:
+                res = json_attr()
+                if hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, dict) and res:
+                    return res
+            except Exception:
+                pass
         except Exception:
-            return {}
+            pass
+    elif isinstance(json_attr, dict):
+        return json_attr
+
+    # 2. Quart / Flask style: `await request.get_json(force=True, silent=True)`
+    get_json = getattr(req, "get_json", None)
+    if callable(get_json):
+        for kwargs in ({"force": True, "silent": True}, {"silent": True}, {}):
+            try:
+                res = get_json(**kwargs)
+                if hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, dict):
+                    return res
+                break
+            except TypeError:
+                continue
+            except Exception:
+                break
+
+    # 3. Raw body bytes/str fallback: `await request.body()` / `await request.get_data()` / `request.data`
+    for attr_name in ("body", "get_data", "data"):
+        raw_attr = getattr(req, attr_name, None)
+        if raw_attr is None:
+            continue
+        try:
+            raw = raw_attr() if callable(raw_attr) else raw_attr
+            if hasattr(raw, "__await__"):
+                raw = await raw
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8", errors="ignore")
+            if isinstance(raw, str) and raw.strip():
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            continue
+    return None
+
+
+async def _read_json_body(explicit_request: Any = None) -> Dict[str, Any]:
+    """Read POST JSON body from explicit request (tests) or AstrBot/Quart context proxy."""
+    if explicit_request is not None:
+        extracted = await _extract_json_from_object(explicit_request)
+        return extracted if isinstance(extracted, dict) else {}
+
+    # Prefer official AstrBot v4 context proxy `astrbot.api.web.request`
+    try:
+        from astrbot.api.web import request as web_req  # type: ignore
+
+        extracted = await _extract_json_from_object(web_req)
+        if isinstance(extracted, dict):
+            return extracted
+    except Exception:
+        pass
+
+    # Fallback to Quart context proxy `quart.request`
+    try:
+        from quart import request as quart_req  # type: ignore
+
+        extracted = await _extract_json_from_object(quart_req)
+        if isinstance(extracted, dict):
+            return extracted
+    except Exception:
+        pass
+
     return {}
 
 
