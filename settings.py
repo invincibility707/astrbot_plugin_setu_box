@@ -10,7 +10,8 @@ from .models import CustomDoujinshiApi, CustomSetuApi
 
 PLUGIN_ID = "astrbot_plugin_setu_box"
 PLUGIN_DISPLAY_NAME = "涩图本子盒子"
-PLUGIN_VERSION = "v1.0.2"
+PLUGIN_VERSION = "v1.0.3"
+DEFAULT_ATRI_API_URL = "https://api.atri.rodeo/v1/doujinshi/random"
 
 DEFAULT_TAG_ALIASES: Dict[str, str] = {
     "ba": "碧蓝档案",
@@ -26,10 +27,11 @@ DEFAULT_TAG_ALIASES: Dict[str, str] = {
 }
 
 DEFAULT_JM_DOMAINS: List[str] = [
-    "www.cdnmhws.cc",
-    "www.cdnmhwscc.vip",
-    "www.cdnblackmyth.club",
-    "www.cdnuc.vip",
+    "www.cdnbtd.net",
+    "www.cdnutc.cc",
+    "www.cdngwc.net",
+    "www.cdngwc.club",
+    "www.cdnbtd.me",
 ]
 
 VALID_RATING_MODES = ("sfw", "mix", "r18")
@@ -140,7 +142,7 @@ class PluginSettings:
     doujinshi_random_api_url: str = "https://api.atri.rodeo/v1/doujinshi/random"
     doujinshi_source_mode: str = "auto"
     jm_api_domains: List[str] = field(default_factory=lambda: list(DEFAULT_JM_DOMAINS))
-    jm_cdn_domain: str = "cdn-msp.jmapiproxy2.cc"
+    jm_cdn_domain: str = "cdn-msp.jmdanjonproxy.xyz"
     doujinshi_format: str = "pdf"
     doujinshi_password: str = ""
     doujinshi_max_pages: int = 80
@@ -210,7 +212,7 @@ class PluginSettings:
                 data.get("doujinshi_source_mode"), "auto", VALID_DOUJINSHI_SOURCES
             ),
             jm_api_domains=jm_domains,
-            jm_cdn_domain=str(data.get("jm_cdn_domain", "cdn-msp.jmapiproxy2.cc")).strip(),
+            jm_cdn_domain=str(data.get("jm_cdn_domain", "cdn-msp.jmdanjonproxy.xyz")).strip(),
             doujinshi_format=_as_choice(data.get("doujinshi_format"), "pdf", VALID_DOUJINSHI_FORMATS),
             doujinshi_password=str(data.get("doujinshi_password") or "").strip(),
             doujinshi_max_pages=_as_int(data.get("doujinshi_max_pages"), 80, 5, 300),

@@ -12,7 +12,12 @@ install_astrbot_stubs()
 
 from astrbot_plugin_setu_box.doujinshi_providers import DoujinshiAggregator  # noqa: E402
 from astrbot_plugin_setu_box.http_pool import AsyncHttpPool, HttpRequestError  # noqa: E402
-from astrbot_plugin_setu_box.jm_crypto import encrypt_jm_data, scramble_jm_image  # noqa: E402
+from astrbot_plugin_setu_box.jm_crypto import (  # noqa: E402
+    decrypt_jm_domain_server,
+    encrypt_jm_data,
+    encrypt_jm_domain_server,
+    scramble_jm_image,
+)
 from astrbot_plugin_setu_box.models import CustomDoujinshiApi, CustomSetuApi  # noqa: E402
 from astrbot_plugin_setu_box.setu_providers import SetuAggregator, rewrite_pixiv_proxy  # noqa: E402
 from astrbot_plugin_setu_box.settings import PluginSettings  # noqa: E402
@@ -42,6 +47,16 @@ class MockHttpPool(AsyncHttpPool):
                     raise res
                 return res, 42
         raise HttpRequestError(f"Unmocked URL: {url}", status=404)
+
+    async def request_text(self, method: str, url: str, **kwargs: Any):
+        self.calls.append((method, url))
+        for prefix, handler in self.routes.items():
+            if prefix in url:
+                res = handler(url, kwargs) if callable(handler) else handler
+                if isinstance(res, Exception):
+                    raise res
+                return str(res), 28
+        raise HttpRequestError(f"Unmocked text URL: {url}", status=404)
 
     async def download_bytes(self, url: str, **kwargs: Any) -> bytes:
         for prefix, data in self.blobs.items():
@@ -206,6 +221,60 @@ class TestSetuAndDoujinshiProviders(unittest.IsolatedAsyncioTestCase):
         custom_spec = CustomDoujinshiApi(name="c1", url="https://custom-dj.example/rand")
         c_work = await agg.fetch_custom_doujinshi(custom_spec)
         self.assertEqual(c_work.title, "自定义本子")
+
+    async def test_jm_cloud_domain_self_healing_and_live_setting_img_host(self):
+        """When all old static JM domains & Atri fail, auto-discover live domains from cloud & recover."""
+        settings = PluginSettings.from_config(
+            {
+                "jm_api_domains": ["expired1.jm.local", "expired2.jm.local"],
+                "jm_cdn_domain": "old-cdn.local",
+                "doujinshi_source_mode": "auto",
+            }
+        )
+        encrypted_newsvr = encrypt_jm_domain_server(
+            {
+                "Server": ["fresh.jm.local"],
+                "jm3_Server": [["fresh2.jm.local", "线路2"]],
+            }
+        )
+        self.assertEqual(decrypt_jm_domain_server(encrypted_newsvr), ["fresh.jm.local", "fresh2.jm.local"])
+
+        def _fresh_jm(url: str, kw: Dict[str, Any]):
+            ts = int(kw["headers"]["tokenparam"].split(",")[0])
+            if "/setting" in url:
+                return {"code": 200, "data": encrypt_jm_data({"img_host": "https://live-img.jm.local"}, ts)}
+            if "/search" in url:
+                data = {"content": [{"id": "880001", "name": "自愈本子测试", "author": "社团A", "tags": ["汉化"]}]}
+                return {"code": 200, "data": encrypt_jm_data(data, ts)}
+            if "/album" in url:
+                data = {"name": "自愈本子测试", "author": ["社团A"], "tags": ["汉化"], "series": []}
+                return {"code": 200, "data": encrypt_jm_data(data, ts)}
+            if "/chapter" in url:
+                data = {"images": ["00001.webp"], "scramble_id": 220980}
+                return {"code": 200, "data": encrypt_jm_data(data, ts)}
+            raise HttpRequestError("404", status=404)
+
+        routes = {
+            "api.atri.rodeo": HttpRequestError("网络连接异常: ClientConnectorDNSError", status=0),
+            "expired1.jm.local": HttpRequestError("网络连接异常: ClientConnectorDNSError", status=0),
+            "expired2.jm.local": HttpRequestError("HTTP 404", status=404),
+            "newsvr-2025.txt": encrypted_newsvr,
+            "fresh.jm.local": _fresh_jm,
+        }
+        persisted: List[List[str]] = []
+        pool = MockHttpPool(settings, routes, {})
+        agg = DoujinshiAggregator(pool, settings, on_jm_domains_discovered=lambda d: persisted.append(d))
+
+        work, errors = await agg.fetch_random_doujinshi(
+            tags=[],
+            custom_apis=[],
+            custom_blocked_tags=[],
+        )
+        self.assertIsNotNone(work)
+        self.assertEqual(work.work_id, "880001")
+        self.assertEqual(work.page_urls, ["https://live-img.jm.local/media/photos/880001/00001.webp"])
+        self.assertEqual(persisted, [["fresh.jm.local", "fresh2.jm.local"]])
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

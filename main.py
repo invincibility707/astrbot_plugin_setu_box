@@ -94,7 +94,11 @@ class SetuBoxPlugin(Star):
         self.store = GovernanceStore(self.data_dir / "setu_box.db")
         self.http = AsyncHttpPool(self.settings)
         self.setu_engine = SetuAggregator(self.http, self.settings)
-        self.dj_engine = DoujinshiAggregator(self.http, self.settings)
+        self.dj_engine = DoujinshiAggregator(
+            self.http,
+            self.settings,
+            on_jm_domains_discovered=lambda doms: self.store.set_kv("jm_api_domains", doms),
+        )
         self.artifacts = TempArtifactManager(self.data_dir, self.settings.temp_file_ttl_seconds)
         self.dashboard = DashboardApiController(self.settings, self.store, self.http)
 
@@ -733,7 +737,7 @@ class SetuBoxPlugin(Star):
             jm_domains=self.store.get_effective_jm_domains(self.settings),
         )
         if work is None:
-            hint = f"（{errors[0]}）" if errors else ""
+            hint = f"（{'；'.join(errors[:3])}）" if errors else ""
             return f"获取随机本子失败{hint}，请稍后重试或调整标签。"
 
         err_pkg = await self._package_and_send_work(

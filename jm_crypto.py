@@ -10,10 +10,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
-JM_APP_VERSION = "1.7.5"
+JM_APP_VERSION = "1.8.2"
 JM_TOKEN_SECRET = "18comicAPP"
 JM_TOKEN_SECRET_CONTENT = "18comicAPPContent"
 JM_DATA_SECRET = "185Hcomic3PAPP7R"
+JM_DOMAIN_SERVER_SECRET = "diosfjckwpqpdfjkvnqQjsik"
 JM_DEFAULT_SCRAMBLE_ID = 220980
 
 # Standard FIPS-197 AES S-Box and Inverse S-Box for zero-dependency pure-Python AES-256-ECB fallback.
@@ -215,6 +216,48 @@ def decrypt_jm_data(encrypted_b64: str, ts: int, secret: str = JM_DATA_SECRET) -
     cipher_bytes = base64.b64decode(encrypted_b64)
     plain = aes_ecb_decrypt(cipher_bytes, key)
     return json.loads(plain.decode("utf-8"))
+
+
+def encrypt_jm_domain_server(obj: Any, secret: str = JM_DOMAIN_SERVER_SECRET) -> str:
+    """Encrypt JM cloud domain-server config payload (helper for offline tests)."""
+    key = hashlib.md5(secret.encode("utf-8")).hexdigest().encode("utf-8")
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return base64.b64encode(aes_ecb_encrypt(raw, key)).decode("ascii")
+
+
+def decrypt_jm_domain_server(raw_b64: str, secret: str = JM_DOMAIN_SERVER_SECRET) -> List[str]:
+    """Decrypt JM BytePlus newsvr-*.txt payload and return deduplicated active API domains."""
+    cleaned = (raw_b64 or "").strip().lstrip("\ufeff")
+    if not cleaned:
+        return []
+    key = hashlib.md5(secret.encode("utf-8")).hexdigest().encode("utf-8")
+    plain = aes_ecb_decrypt(base64.b64decode(cleaned), key).decode("utf-8")
+    payload = json.loads(plain)
+    if not isinstance(payload, dict):
+        return []
+
+    domains: List[str] = []
+    seen = set()
+
+    def _add(raw_host: Any) -> None:
+        host = str(raw_host or "").strip().replace("https://", "").replace("http://", "").strip("/")
+        if host and "." in host and host not in seen:
+            seen.add(host)
+            domains.append(host)
+
+    for key_name in ("Server", "Setting"):
+        entries = payload.get(key_name)
+        if isinstance(entries, list):
+            for entry in entries:
+                _add(entry)
+    jm3 = payload.get("jm3_Server")
+    if isinstance(jm3, list):
+        for entry in jm3:
+            if isinstance(entry, list) and entry:
+                _add(entry[0])
+            elif isinstance(entry, str):
+                _add(entry)
+    return domains
 
 
 def jm_slice_count(aid: int, image_name: str, scramble_id: int = JM_DEFAULT_SCRAMBLE_ID) -> int:

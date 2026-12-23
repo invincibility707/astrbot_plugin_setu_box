@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from astrbot.api import logger
 
@@ -11,13 +12,22 @@ from .jm_crypto import (
     JM_DEFAULT_SCRAMBLE_ID,
     JM_TOKEN_SECRET,
     decrypt_jm_data,
+    decrypt_jm_domain_server,
     descramble_jm_image,
     jm_auth_headers,
 )
 from .models import CustomDoujinshiApi, DoujinshiSearchItem, DoujinshiWork
 from .safety import is_content_safe
 from .setu_providers import extract_dot_path
-from .settings import PLUGIN_DISPLAY_NAME, PluginSettings
+from .settings import DEFAULT_ATRI_API_URL, DEFAULT_JM_DOMAINS, PLUGIN_DISPLAY_NAME, PluginSettings
+
+JM_DOMAIN_SERVER_URLS: Tuple[str, ...] = (
+    "https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt",
+    "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt",
+    "https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt",
+)
+JM_DISCOVERY_CACHE_TTL = 1800.0
+JM_SETTING_CACHE_TTL = 3600.0
 
 
 def _coerce_str_list(val: Any) -> List[str]:
@@ -39,9 +49,19 @@ def _coerce_str_list(val: Any) -> List[str]:
 class DoujinshiAggregator:
     """Pure-async Doujinshi engine: Atri random API + JMComic mobile API + Custom JSON APIs."""
 
-    def __init__(self, http_pool: AsyncHttpPool, settings: PluginSettings):
+    def __init__(
+        self,
+        http_pool: AsyncHttpPool,
+        settings: PluginSettings,
+        on_jm_domains_discovered: Optional[Callable[[List[str]], None]] = None,
+    ):
         self.http = http_pool
         self.settings = settings
+        self._on_jm_domains_discovered = on_jm_domains_discovered
+        self._discovered_jm_domains: List[str] = []
+        self._last_discovery_at: float = 0.0
+        self._live_img_host: str = ""
+        self._last_setting_at: float = 0.0
 
     def update_settings(self, settings: PluginSettings) -> None:
         self.settings = settings
@@ -143,68 +163,134 @@ class DoujinshiAggregator:
         )
 
     # ------------------------------------------------------------------
-    # Pure-async JMComic mobile API (multi-domain failover + AES-256-ECB + descramble)
+    # Pure-async JMComic mobile API (cloud domain self-discovery + AES-256-ECB + descramble)
     # ------------------------------------------------------------------
+    async def discover_live_jm_domains(self, *, force: bool = False) -> List[str]:
+        """Fetch & decrypt latest active JM API domains from BytePlus cloud nodes."""
+        now = time.monotonic()
+        if (
+            not force
+            and self._discovered_jm_domains
+            and (now - self._last_discovery_at) < JM_DISCOVERY_CACHE_TTL
+        ):
+            return list(self._discovered_jm_domains)
+
+        for url in JM_DOMAIN_SERVER_URLS:
+            try:
+                raw_text, _ = await self.http.request_text("GET", url, timeout_seconds=8.0)
+                domains = decrypt_jm_domain_server(raw_text)
+                if domains:
+                    self._discovered_jm_domains = domains
+                    self._last_discovery_at = now
+                    self.http.register_known_sources([(f"jm:{d}", "jm_domain") for d in domains])
+                    if self._on_jm_domains_discovered is not None:
+                        try:
+                            self._on_jm_domains_discovered(list(domains))
+                        except Exception as cb_exc:
+                            logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 持久化新 JM 域名失败: {cb_exc}")
+                    logger.info(f"[{PLUGIN_DISPLAY_NAME}] 已从云端自动发现 {len(domains)} 个可用 JM 域名: {', '.join(domains)}")
+                    return list(domains)
+            except Exception as exc:
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 拉取 JM 云端域名表失败 ({url.split('/')[2]}): {exc}")
+                continue
+
+        return list(self._discovered_jm_domains)
+
+    async def _jm_request_single(
+        self,
+        domain: str,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[Any], str]:
+        source_name = f"jm:{domain}"
+        base = domain if domain.startswith("http") else f"https://{domain}"
+        url = f"{base.rstrip('/')}/{path.lstrip('/')}"
+        ts, headers = jm_auth_headers(secret=JM_TOKEN_SECRET)
+        try:
+            envelope, latency = await self.http.request_json(
+                "GET", url, params=params, headers=headers
+            )
+        except HttpRequestError as exc:
+            self.http.record_failure(source_name, "jm_domain", str(exc), immediate_cooldown=True)
+            return None, f"{domain}: {exc}"
+
+        if not isinstance(envelope, dict):
+            self.http.record_failure(source_name, "jm_domain", "响应格式非法", immediate_cooldown=True)
+            return None, f"{domain}: 响应格式非法"
+
+        code = envelope.get("code")
+        if code not in (None, 200, "200"):
+            msg = str(envelope.get("errorMsg") or envelope.get("msg") or f"code={code}")
+            self.http.record_failure(source_name, "jm_domain", msg)
+            return None, f"{domain}: {msg}"
+
+        raw_data = envelope.get("data")
+        try:
+            decoded = decrypt_jm_data(raw_data, ts) if isinstance(raw_data, str) else raw_data
+        except Exception as exc:
+            self.http.record_failure(source_name, "jm_domain", f"解密失败: {exc}")
+            return None, f"{domain}: 数据解密失败"
+
+        self.http.record_success(source_name, "jm_domain", latency)
+        return decoded, ""
+
     async def _jm_api_get(
         self,
         path: str,
         params: Optional[Dict[str, Any]] = None,
         *,
         domains: Optional[Sequence[str]] = None,
+        allow_discovery: bool = True,
     ) -> Tuple[Any, str]:
-        domain_list = [d.strip() for d in (domains or self.settings.jm_api_domains) if d.strip()]
-        if not domain_list:
-            raise HttpRequestError("未配置任何 JM API 域名")
+        base_list = [d.strip() for d in (domains or self.settings.jm_api_domains) if d.strip()]
+        # Merge any already-discovered live domains ahead of stale fallbacks
+        merged: List[str] = []
+        for d in (*self._discovered_jm_domains, *base_list):
+            if d and d not in merged:
+                merged.append(d)
+        if not merged:
+            merged = list(DEFAULT_JM_DOMAINS)
 
-        ready_domains = [d for d in domain_list if not self.http.is_cooling_down(f"jm:{d}")]
+        ready_domains = [d for d in merged if not self.http.is_cooling_down(f"jm:{d}")]
         if not ready_domains:
-            ready_domains = domain_list
+            ready_domains = merged
 
+        tried = set()
         last_error = "JM 所有节点均不可用"
         for domain in ready_domains:
-            source_name = f"jm:{domain}"
-            base = domain if domain.startswith("http") else f"https://{domain}"
-            url = f"{base.rstrip('/')}/{path.lstrip('/')}"
-            ts, headers = jm_auth_headers(secret=JM_TOKEN_SECRET)
-            try:
-                envelope, latency = await self.http.request_json(
-                    "GET", url, params=params, headers=headers
-                )
-            except HttpRequestError as exc:
-                self.http.record_failure(source_name, "jm_domain", str(exc), immediate_cooldown=True)
-                last_error = f"{domain}: {exc}"
-                continue
+            tried.add(domain)
+            decoded, err = await self._jm_request_single(domain, path, params)
+            if not err:
+                return decoded, domain
+            last_error = err
 
-            if not isinstance(envelope, dict):
-                self.http.record_failure(source_name, "jm_domain", "响应格式非法", immediate_cooldown=True)
-                last_error = f"{domain}: 响应格式非法"
-                continue
-
-            code = envelope.get("code")
-            if code not in (None, 200, "200"):
-                msg = str(envelope.get("errorMsg") or envelope.get("msg") or f"code={code}")
-                self.http.record_failure(source_name, "jm_domain", msg)
-                last_error = f"{domain}: {msg}"
-                continue
-
-            raw_data = envelope.get("data")
-            try:
-                if isinstance(raw_data, str):
-                    decoded = decrypt_jm_data(raw_data, ts)
-                else:
-                    decoded = raw_data
-            except Exception as exc:
-                self.http.record_failure(source_name, "jm_domain", f"解密失败: {exc}")
-                last_error = f"{domain}: 数据解密失败"
-                continue
-
-            self.http.record_success(source_name, "jm_domain", latency)
-            return decoded, domain
+        # Auto self-heal: if every configured domain failed, fetch live cloud domains and retry immediately
+        if allow_discovery:
+            fresh = await self.discover_live_jm_domains(force=True)
+            retry_pool = [d for d in (*fresh, *DEFAULT_JM_DOMAINS) if d not in tried]
+            for domain in retry_pool:
+                tried.add(domain)
+                decoded, err = await self._jm_request_single(domain, path, params)
+                if not err:
+                    return decoded, domain
+                last_error = err
 
         raise HttpRequestError(last_error)
 
-    def _jm_cdn_base(self, active_domain: str) -> str:
-        cdn = (self.settings.jm_cdn_domain or active_domain).strip()
+    async def _resolve_jm_cdn_base(self, active_domain: str) -> str:
+        """Return live JM image CDN host (auto-probed via /setting with 1h cache)."""
+        now = time.monotonic()
+        if not self._live_img_host or (now - self._last_setting_at) >= JM_SETTING_CACHE_TTL:
+            try:
+                setting, err = await self._jm_request_single(active_domain, "/setting")
+                if not err and isinstance(setting, dict):
+                    img_host = str(setting.get("img_host") or "").strip()
+                    if img_host:
+                        self._live_img_host = img_host
+                        self._last_setting_at = now
+            except Exception:
+                pass
+        cdn = (self._live_img_host or self.settings.jm_cdn_domain or active_domain).strip()
         if not cdn.startswith("http"):
             cdn = f"https://{cdn}"
         return cdn.rstrip("/")
@@ -227,7 +313,7 @@ class DoujinshiAggregator:
         if not isinstance(content, list):
             return []
 
-        cdn_base = self._jm_cdn_base(active_domain)
+        cdn_base = await self._resolve_jm_cdn_base(active_domain)
         items: List[DoujinshiSearchItem] = []
         for entry in content:
             if not isinstance(entry, dict):
@@ -318,7 +404,7 @@ class DoujinshiAggregator:
         if not images:
             raise HttpRequestError(f"JM{work_id} 章节 {chapter_id} 无可用页图")
 
-        cdn_base = self._jm_cdn_base(active_domain)
+        cdn_base = await self._resolve_jm_cdn_base(active_domain)
         page_urls: List[str] = []
         for img_name in images:
             if img_name.startswith("http"):
@@ -369,10 +455,19 @@ class DoujinshiAggregator:
             for spec in enabled_custom:
                 plan.append((f"custom:{spec.name}", spec))
         else:
-            plan.append(("atri", None))
+            # 'auto': custom APIs -> user-customized Atri URL -> self-healing JM -> default Atri fallback
             for spec in enabled_custom:
                 plan.append((f"custom:{spec.name}", spec))
-            plan.append(("jm", None))
+            has_custom_atri = (
+                bool(self.settings.doujinshi_random_api_url)
+                and self.settings.doujinshi_random_api_url.rstrip("/") != DEFAULT_ATRI_API_URL.rstrip("/")
+            )
+            if has_custom_atri:
+                plan.append(("atri", None))
+                plan.append(("jm", None))
+            else:
+                plan.append(("jm", None))
+                plan.append(("atri", None))
 
         errors: List[str] = []
         for source_key, spec in plan:
@@ -383,9 +478,14 @@ class DoujinshiAggregator:
                     work = await self.fetch_atri_random(tags=tags)
                 elif source_key == "jm":
                     kw = " ".join(tags) if tags else "汉化"
+                    rand_page = 1 if tags else random.randint(1, 4)
                     hits = await self.search_jm(
-                        kw, limit=10, custom_blocked_tags=custom_blocked_tags, domains=jm_domains
+                        kw, page=rand_page, limit=20, custom_blocked_tags=custom_blocked_tags, domains=jm_domains
                     )
+                    if not hits and rand_page > 1:
+                        hits = await self.search_jm(
+                            kw, page=1, limit=20, custom_blocked_tags=custom_blocked_tags, domains=jm_domains
+                        )
                     if not hits:
                         errors.append("jm: 未检索到符合条件的随机候选")
                         continue

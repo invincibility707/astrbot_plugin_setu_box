@@ -187,6 +187,48 @@ class AsyncHttpPool:
         except ValueError as exc:
             raise HttpRequestError(f"响应非合法 JSON: {exc}", status=0, retryable=False) from exc
 
+    async def request_text(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[str, int]:
+        """Perform an async HTTP request and return (response_text, latency_ms)."""
+        session = await self.get_session()
+        req_timeout = (
+            aiohttp.ClientTimeout(
+                total=timeout_seconds,
+                sock_connect=min(5.0, timeout_seconds),
+            )
+            if timeout_seconds
+            else None
+        )
+        proxy = self.settings.http_proxy or None
+        started = time.monotonic()
+        try:
+            async with session.request(
+                method.upper(),
+                url,
+                params=params,
+                headers=headers,
+                proxy=proxy,
+                timeout=req_timeout,
+            ) as resp:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                if resp.status >= 400:
+                    raise HttpRequestError(f"HTTP {resp.status}", status=resp.status, retryable=(resp.status >= 500 or resp.status == 429))
+                text = await resp.text()
+                return text, latency_ms
+        except HttpRequestError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise HttpRequestError("请求超时", status=0, retryable=True) from exc
+        except aiohttp.ClientError as exc:
+            raise HttpRequestError(f"网络连接异常: {type(exc).__name__}", status=0, retryable=True) from exc
+
     async def download_bytes(
         self,
         url: str,

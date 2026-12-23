@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.3
+- **彻底修复 `/随机本子` 因 `api.atri.rodeo` DNS 失效与旧 JM 域名过期导致的拉取失败**：
+  - 内置 **JM 云端动态域名自动发现机制**（优先北京 BytePlus 国内直连节点 + 香港/新加坡备节点，纯 Python AES-256-ECB 自动解密 `newsvr-2025.txt`）：当本地/旧配置中的 JM 域名全部失效时自动拉取现网最新可用线路并无缝重试自愈。
+  - 新增 **JM `/setting` 实时图床（`img_host`）自动探测与缓存**，同步将默认 JM API 域名池与图床更新为实测可用节点（`www.cdnbtd.net` / `www.cdnutc.cc` / `www.cdngwc.net` / `www.cdngwc.club` / `www.cdnbtd.me` 与 `cdn-msp.jmdanjonproxy.xyz`）。
+  - 优化 `auto` 模式的本子数据源调度优先级（自定义源 → 用户自填非默认 Atri 地址 → 自愈 JM → 默认 Atri 兜底），并在全部失败时汇总展示多源错误明细避免误导排障。
+
 ## v1.0.2
 - **修复控制台 POST 接口请求体为空（`session_id 不能为空`）**：适配 AstrBot v4 官方 `astrbot.api.web.request` / `json_response`（及 Quart `request` / `jsonify` 回退）的零参数上下文代理取参规范，彻底修复新增/编辑会话策略、保存别名/屏蔽词、保存自定义 API、重置冷却与取消撤回任务全部 POST 接口。
 - **优化弹窗提交流程**：会话策略与自定义 API 弹窗仅在后端保存成功后关闭，异常时保留已填内容避免重复输入。

@@ -133,25 +133,26 @@
     "description": "随机本子默认数据源",
     "type": "string",
     "default": "auto",
-    "options": ["auto", "atri", "jm", "custom"],
-    "hint": "auto=优先 Atri，异常冷却时自动回退自定义源或 JM 热门随机"
+    "options": ["auto", "jm", "atri", "custom"],
+    "hint": "auto=优先自定义源与云端自愈 JM，异常时自动回退 Atri；亦可锁定单源"
   },
   "jm_api_domains": {
     "description": "JM（禁漫）移动端 API 域名列表",
     "type": "list",
     "default": [
-      "www.cdnmhws.cc",
-      "www.cdnmhwscc.vip",
-      "www.cdnblackmyth.club",
-      "www.cdnuc.vip"
+      "www.cdnbtd.net",
+      "www.cdnutc.cc",
+      "www.cdngwc.net",
+      "www.cdngwc.club",
+      "www.cdnbtd.me"
     ],
-    "hint": "按顺序轮询并带异常自动冷却；可在 Web Dashboard 动态更新"
+    "hint": "按顺序轮询并带异常自动冷却；若全部失效将自动从云端拉取最新现网域名自愈"
   },
   "jm_cdn_domain": {
-    "description": "JM 图片 CDN 域名（留空自动复用接口响应/当前域名）",
+    "description": "JM 图片 CDN 域名（留空自动通过 /setting 探测实时图床）",
     "type": "string",
-    "default": "cdn-msp.jmapiproxy2.cc",
-    "hint": "若图片下载慢或 403，可更换为可用的 JM 图片 CDN 域名"
+    "default": "cdn-msp.jmdanjonproxy.xyz",
+    "hint": "支持自动探测 /setting 实时 img_host，下载失败时自动回退备用图床"
   },
   "doujinshi_format": {
     "description": "本子打包格式",
