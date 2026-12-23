@@ -10,7 +10,7 @@ from .models import CustomDoujinshiApi, CustomSetuApi
 
 PLUGIN_ID = "astrbot_plugin_setu_box"
 PLUGIN_DISPLAY_NAME = "涩图本子盒子"
-PLUGIN_VERSION = "v1.0.3"
+PLUGIN_VERSION = "v1.0.4"
 DEFAULT_ATRI_API_URL = "https://api.atri.rodeo/v1/doujinshi/random"
 
 DEFAULT_TAG_ALIASES: Dict[str, str] = {
@@ -40,6 +40,7 @@ VALID_SETU_API_TYPES = ("all", "lolicon", "sexnyan", "custom")
 VALID_DELIVERY_MODES = ("auto", "direct", "forward")
 VALID_DOUJINSHI_SOURCES = ("auto", "atri", "jm", "custom")
 VALID_DOUJINSHI_FORMATS = ("pdf", "zip")
+VALID_ONEBOT_FILE_TRANSPORTS = ("auto", "stream", "local", "base64")
 
 
 def _as_bool(raw: Any, default: bool) -> bool:
@@ -154,6 +155,8 @@ class PluginSettings:
     auto_revoke_delay: int = 120
     auto_revoke_setu: bool = True
     auto_revoke_doujinshi: bool = True
+    onebot_file_transport: str = "auto"
+    stream_chunk_kb: int = 128
 
     http_proxy: str = ""
     http_timeout_seconds: int = 20
@@ -225,6 +228,10 @@ class PluginSettings:
             auto_revoke_delay=_as_int(data.get("auto_revoke_delay"), 120, 0, 86400),
             auto_revoke_setu=_as_bool(data.get("auto_revoke_setu"), True),
             auto_revoke_doujinshi=_as_bool(data.get("auto_revoke_doujinshi"), True),
+            onebot_file_transport=_as_choice(
+                data.get("onebot_file_transport"), "auto", VALID_ONEBOT_FILE_TRANSPORTS
+            ),
+            stream_chunk_kb=_as_int(data.get("stream_chunk_kb"), 128, 32, 512),
             http_proxy=str(data.get("http_proxy") or "").strip(),
             http_timeout_seconds=_as_int(data.get("http_timeout_seconds"), 20, 5, 120),
             http_connect_timeout_seconds=5.0,

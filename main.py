@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import math
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -117,6 +120,7 @@ class SetuBoxPlugin(Star):
         self._search_sessions: Dict[str, SearchPickSession] = {}
         self._session_locks: Dict[str, asyncio.Lock] = {}
         self._bot_clients: Dict[str, Any] = {}
+        self._stream_upload_supported: Dict[str, bool] = {}
         self._maintenance_task: Optional[asyncio.Task] = None
         self._closed = False
 
@@ -147,6 +151,7 @@ class SetuBoxPlugin(Star):
         self._search_sessions.clear()
         self._session_locks.clear()
         self._bot_clients.clear()
+        self._stream_upload_supported.clear()
 
     # ------------------------------------------------------------------
     # Helpers: Event metadata, locks, permissions, cooldowns, quotas
@@ -356,6 +361,125 @@ class SetuBoxPlugin(Star):
             logger.warning(f"[{PLUGIN_DISPLAY_NAME}] OneBot 直发回退标准通道: {exc}")
         return None
 
+    @staticmethod
+    def _extract_stream_file_path(resp: Any) -> Optional[str]:
+        if isinstance(resp, str) and resp.strip():
+            return resp.strip()
+        if isinstance(resp, dict):
+            for key in ("file_path", "path", "file"):
+                val = resp.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            inner = resp.get("data")
+            if isinstance(inner, str) and inner.strip():
+                return inner.strip()
+            if isinstance(inner, dict):
+                for key in ("file_path", "path", "file"):
+                    val = inner.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        return None
+
+    async def _upload_file_via_onebot_stream(
+        self,
+        call_fn: Any,
+        file_path: Path,
+        display_name: str,
+        *,
+        chunk_kb: int = 128,
+    ) -> Optional[str]:
+        """Upload file in chunks via NapCat/SnowLuma `upload_file_stream`, returning protocol-local path."""
+        raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+        file_size = len(raw_bytes)
+        if file_size == 0:
+            return None
+
+        chunk_size = max(32, min(512, int(chunk_kb))) * 1024
+        total_chunks = max(1, math.ceil(file_size / chunk_size))
+        stream_id = uuid.uuid4().hex
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        ext = file_path.suffix.lower() or ".bin"
+        safe_stream_name = f"setubox_{stream_id[:12]}{ext}"
+        last_resp: Any = None
+
+        try:
+            for idx in range(total_chunks):
+                chunk = raw_bytes[idx * chunk_size : (idx + 1) * chunk_size]
+                chunk_b64 = base64.b64encode(chunk).decode("ascii")
+                last_resp = await call_fn(
+                    "upload_file_stream",
+                    stream_id=stream_id,
+                    chunk_data=chunk_b64,
+                    chunk_index=idx,
+                    total_chunks=total_chunks,
+                    file_size=file_size,
+                    filename=safe_stream_name,
+                    expected_sha256=sha256_hex,
+                    file_retention=300000,
+                )
+
+            # Some implementations finalize automatically on the last chunk; otherwise send is_complete=True
+            remote_path = self._extract_stream_file_path(last_resp)
+            if not remote_path:
+                complete_resp = await call_fn(
+                    "upload_file_stream",
+                    stream_id=stream_id,
+                    is_complete=True,
+                    expected_sha256=sha256_hex,
+                    filename=safe_stream_name,
+                )
+                remote_path = self._extract_stream_file_path(complete_resp)
+
+            if remote_path:
+                logger.info(
+                    f"[{PLUGIN_DISPLAY_NAME}] 流式分片上传完成（{total_chunks} 片，{file_size / 1024:.0f} KB）"
+                )
+                return remote_path
+            return None
+        except Exception as exc:
+            logger.warning(f"[{PLUGIN_DISPLAY_NAME}] upload_file_stream 不可用或失败: {exc}")
+            try:
+                await call_fn("upload_file_stream", stream_id=stream_id, reset=True)
+            except Exception:
+                pass
+            return None
+
+    async def _onebot_upload_file_action(
+        self,
+        call_fn: Any,
+        *,
+        group_id: str,
+        user_id: str,
+        file_ref: str,
+        display_name: str,
+    ) -> Optional[str]:
+        """Call OneBot upload_group_file / upload_private_file and return message_id if present."""
+        if group_id and group_id.isdigit():
+            resp = await call_fn(
+                "upload_group_file",
+                group_id=int(group_id),
+                file=file_ref,
+                name=display_name,
+            )
+        elif user_id and user_id.isdigit():
+            resp = await call_fn(
+                "upload_private_file",
+                user_id=int(user_id),
+                file=file_ref,
+                name=display_name,
+            )
+        else:
+            raise RuntimeError("缺少有效的群号或用户 ID，无法上传文件")
+
+        if isinstance(resp, dict):
+            mid = resp.get("message_id")
+            if mid:
+                return str(mid)
+            inner = resp.get("data")
+            if isinstance(inner, dict) and inner.get("message_id"):
+                return str(inner["message_id"])
+        return None
+
     async def _send_file_artifact(
         self,
         event: AstrMessageEvent,
@@ -382,22 +506,6 @@ class SetuBoxPlugin(Star):
                 delay_seconds=delay_seconds,
             )
 
-        file_comp = File(file=str(file_path), name=display_name)
-        try:
-            await self._send_and_schedule_revoke(
-                event,
-                [file_comp],
-                platform=platform,
-                session_id=session_id,
-                group_id=group_id,
-                user_id=user_id,
-                target_type=target_type,
-                delay_seconds=delay_seconds,
-            )
-            return
-        except Exception as exc:
-            logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 标准 File 组件发送失败，尝试协议文件上传兜底: {exc}")
-
         bot = getattr(event, "bot", None)
         call_fn = None
         if bot is not None:
@@ -405,24 +513,114 @@ class SetuBoxPlugin(Star):
                 call_fn = bot.api.call_action
             elif hasattr(bot, "call_action"):
                 call_fn = bot.call_action
-        if call_fn is not None:
-            if group_id and group_id.isdigit():
-                await call_fn(
-                    "upload_group_file",
-                    group_id=int(group_id),
-                    file=str(file_path),
-                    name=display_name,
+
+        mode = self.settings.onebot_file_transport
+        last_error: Optional[Exception] = None
+
+        # Tier 1 (OneBot / SnowLuma / NapCat): Chunked stream upload solves Docker cross-container ENOENT
+        if (
+            platform == "aiocqhttp"
+            and call_fn is not None
+            and mode in ("auto", "stream")
+            and self._stream_upload_supported.get(platform, True)
+        ):
+            remote_path = await self._upload_file_via_onebot_stream(
+                call_fn,
+                file_path,
+                display_name,
+                chunk_kb=self.settings.stream_chunk_kb,
+            )
+            if remote_path:
+                try:
+                    sent_mid = await self._onebot_upload_file_action(
+                        call_fn,
+                        group_id=group_id,
+                        user_id=user_id,
+                        file_ref=remote_path,
+                        display_name=display_name,
+                    )
+                    if delay_seconds > 0 and sent_mid:
+                        self.store.enqueue_revoke(
+                            platform=platform,
+                            session_id=session_id,
+                            group_id=group_id,
+                            user_id=user_id,
+                            message_id=sent_mid,
+                            target_type=target_type,
+                            delay_seconds=delay_seconds,
+                        )
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 流式上传后发送群/私聊文件失败: {exc}")
+            elif mode == "auto":
+                # Avoid repeatedly probing unsupported stream action on legacy adapters
+                self._stream_upload_supported[platform] = False
+
+        # Tier 2: Standard AstrBot File component (works natively on same-host OneBot, Telegram, Discord, etc.)
+        if mode != "base64":
+            file_comp = File(file=str(file_path), name=display_name)
+            try:
+                await self._send_and_schedule_revoke(
+                    event,
+                    [file_comp],
+                    platform=platform,
+                    session_id=session_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    target_type=target_type,
+                    delay_seconds=delay_seconds,
                 )
                 return
-            if user_id and user_id.isdigit():
-                await call_fn(
-                    "upload_private_file",
-                    user_id=int(user_id),
-                    file=str(file_path),
-                    name=display_name,
-                )
-                return
-        raise RuntimeError("当前平台不支持发送该文件附件")
+            except Exception as exc:
+                last_error = exc
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 标准 File 组件发送失败，尝试协议兜底: {exc}")
+
+        # Tier 3: OneBot direct base64:// fallback (cross-container fallback when stream is unavailable)
+        if platform == "aiocqhttp" and call_fn is not None:
+            try:
+                raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+                if len(raw_bytes) <= 45 * 1024 * 1024:
+                    b64_uri = "base64://" + base64.b64encode(raw_bytes).decode("ascii")
+                    sent_mid = await self._onebot_upload_file_action(
+                        call_fn,
+                        group_id=group_id,
+                        user_id=user_id,
+                        file_ref=b64_uri,
+                        display_name=display_name,
+                    )
+                    if delay_seconds > 0 and sent_mid:
+                        self.store.enqueue_revoke(
+                            platform=platform,
+                            session_id=session_id,
+                            group_id=group_id,
+                            user_id=user_id,
+                            message_id=sent_mid,
+                            target_type=target_type,
+                            delay_seconds=delay_seconds,
+                        )
+                    return
+            except Exception as exc:
+                last_error = exc
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] OneBot base64:// 文件上传失败: {exc}")
+
+            # Final fallback: try raw local path via upload_group_file when explicitly forced to local
+            if mode == "local":
+                try:
+                    await self._onebot_upload_file_action(
+                        call_fn,
+                        group_id=group_id,
+                        user_id=user_id,
+                        file_ref=str(file_path),
+                        display_name=display_name,
+                    )
+                    return
+                except Exception as exc:
+                    last_error = exc
+
+        raise RuntimeError(
+            f"文件发送失败（请确认协议端支持 upload_file_stream / base64:// 或已挂载共享目录）：{last_error}"
+        )
 
     # ------------------------------------------------------------------
     # Core Business Flows: Setu / Doujinshi / Search / JM
@@ -528,18 +726,21 @@ class SetuBoxPlugin(Star):
                 f"已将 {len(prepared)} 张图片封装为 DOCX 文档防风控发送"
                 + (f"（预计 {delay_sec}s 后自动撤回）" if delay_sec > 0 else "")
             )
-            await self._send_file_artifact(
-                event,
-                file_path,
-                display_name,
-                notice,
-                platform=platform,
-                session_id=session_id,
-                group_id=group_id,
-                user_id=user_id,
-                target_type="setu",
-                delay_seconds=delay_sec,
-            )
+            try:
+                await self._send_file_artifact(
+                    event,
+                    file_path,
+                    display_name,
+                    notice,
+                    platform=platform,
+                    session_id=session_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    target_type="setu",
+                    delay_seconds=delay_sec,
+                )
+            except Exception as exc:
+                return f"DOCX 文档发送失败：{exc}"
         else:
             use_forward = (
                 platform == "aiocqhttp"
@@ -662,18 +863,21 @@ class SetuBoxPlugin(Star):
         if delay_sec > 0:
             info_lines.append(f"将在约 {delay_sec} 秒后自动撤回消息。")
 
-        await self._send_file_artifact(
-            event,
-            file_path,
-            display_name,
-            "\n".join(info_lines),
-            platform=platform,
-            session_id=session_id,
-            group_id=group_id,
-            user_id=user_id,
-            target_type="doujinshi",
-            delay_seconds=delay_sec,
-        )
+        try:
+            await self._send_file_artifact(
+                event,
+                file_path,
+                display_name,
+                "\n".join(info_lines),
+                platform=platform,
+                session_id=session_id,
+                group_id=group_id,
+                user_id=user_id,
+                target_type="doujinshi",
+                delay_seconds=delay_sec,
+            )
+        except Exception as exc:
+            return f"本子文件发送失败：{exc}"
 
         # Record cooldown & quota ONLY after delivery succeeds
         self._mark_cooldown("doujinshi", user_id, self.settings.doujinshi_cooldown_seconds)

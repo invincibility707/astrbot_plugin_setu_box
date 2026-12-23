@@ -221,7 +221,7 @@
     const setuApis = state.custom_setu_apis || [];
     const djApis = state.custom_doujinshi_apis || [];
 
-    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.3";
+    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.4";
     document.getElementById("kpi-rating").textContent = String(settings.default_rating_mode || "sfw").toUpperCase();
     document.getElementById("kpi-sessions").textContent = String(sessions.length);
     document.getElementById("kpi-cooling").textContent = String(sources.filter((s) => s.cooling_down).length);

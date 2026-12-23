@@ -309,6 +309,111 @@ class TestPluginE2EAndCompliance(unittest.IsolatedAsyncioTestCase):
             else:
                 sys.modules["astrbot.api.web"] = prev
 
+    async def test_onebot_stream_upload_cross_container_success(self):
+        """SnowLuma/NapCat cross-container upload uses chunked upload_file_stream + protocol-local path."""
+        import base64
+        import hashlib
+
+        chunks_by_stream: dict[str, dict[int, bytes]] = {}
+        uploaded_group_files: list[dict] = []
+
+        class _StreamBotApi:
+            async def call_action(self, action: str, **kwargs):
+                if action == "upload_file_stream":
+                    sid = kwargs["stream_id"]
+                    if kwargs.get("is_complete"):
+                        buf = b"".join(v for _, v in sorted(chunks_by_stream[sid].items()))
+                        assert hashlib.sha256(buf).hexdigest() == kwargs["expected_sha256"]
+                        return {"file_path": f"/snowluma/cache/{kwargs['filename']}"}
+                    chunks_by_stream.setdefault(sid, {})[int(kwargs["chunk_index"])] = base64.b64decode(
+                        kwargs["chunk_data"]
+                    )
+                    return {"status": "ok"}
+                if action == "upload_group_file":
+                    uploaded_group_files.append(dict(kwargs))
+                    return {"message_id": 778899}
+                if action == "send_group_msg":
+                    return {"message_id": 778800}
+                return {"status": "ok"}
+
+        class _StreamBot:
+            api = _StreamBotApi()
+
+        # Write a multi-chunk payload (~100 KiB with chunk_kb=32 -> 4 chunks)
+        self.plugin.settings.stream_chunk_kb = 32
+        payload = (b"%PDF-1.4\n" + b"ABCD" * 26000)
+        file_path, display_name = self.plugin.artifacts.write_artifact("测试跨容器本子", "pdf", payload)
+        ev = AstrMessageEvent("/本子", group_id="667788", user_id="u31", bot=_StreamBot())
+
+        await self.plugin._send_file_artifact(
+            ev,
+            file_path,
+            display_name,
+            "已打包测试本子",
+            platform="aiocqhttp",
+            session_id="aiocqhttp:GroupMessage:667788",
+            group_id="667788",
+            user_id="u31",
+            target_type="doujinshi",
+            delay_seconds=60,
+        )
+        self.assertEqual(len(uploaded_group_files), 1)
+        call_args = uploaded_group_files[0]
+        self.assertEqual(call_args["group_id"], 667788)
+        self.assertTrue(call_args["file"].startswith("/snowluma/cache/"))
+        self.assertEqual(call_args["name"], display_name)
+        # Verify reassembled bytes match original payload byte-for-byte
+        stream_chunks = next(iter(chunks_by_stream.values()))
+        self.assertGreaterEqual(len(stream_chunks), 3)
+        self.assertEqual(b"".join(v for _, v in sorted(stream_chunks.items())), payload)
+
+    async def test_onebot_base64_fallback_when_stream_unsupported_and_local_enoent(self):
+        """When upload_file_stream is unsupported and local path raises ENOENT, fall back to base64://."""
+        import base64
+
+        uploaded_group_files: list[dict] = []
+
+        class _FallbackBotApi:
+            async def call_action(self, action: str, **kwargs):
+                if action == "upload_file_stream":
+                    raise RuntimeError("unsupported action: upload_file_stream")
+                if action == "upload_group_file":
+                    uploaded_group_files.append(dict(kwargs))
+                    return {"message_id": 889900}
+                return {"status": "ok"}
+
+        class _FallbackBot:
+            api = _FallbackBotApi()
+
+        class _EnoentFileEvent(AstrMessageEvent):
+            async def send(self, chain):
+                if any(isinstance(c, File) for c in chain.chain):
+                    raise RuntimeError("ENOENT: no such file or directory, realpath '/AstrBot/...'")
+                return await super().send(chain)
+
+        payload = b"%PDF-1.4\nhello cross container"
+        file_path, display_name = self.plugin.artifacts.write_artifact("兜底本子", "pdf", payload)
+        ev = _EnoentFileEvent("/本子", group_id="554433", user_id="u32", bot=_FallbackBot())
+
+        await self.plugin._send_file_artifact(
+            ev,
+            file_path,
+            display_name,
+            "已打包兜底本子",
+            platform="aiocqhttp",
+            session_id="aiocqhttp:GroupMessage:554433",
+            group_id="554433",
+            user_id="u32",
+            target_type="doujinshi",
+            delay_seconds=0,
+        )
+        self.assertEqual(len(uploaded_group_files), 1)
+        file_arg = uploaded_group_files[0]["file"]
+        self.assertTrue(file_arg.startswith("base64://"))
+        self.assertEqual(base64.b64decode(file_arg[len("base64://") :]), payload)
+        # Confirm unsupported stream capability was cached to avoid re-probing
+        self.assertFalse(self.plugin._stream_upload_supported.get("aiocqhttp", True))
+
 
 if __name__ == "__main__":
     unittest.main()

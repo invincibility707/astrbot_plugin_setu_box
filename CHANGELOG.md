@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.4
+- **修复 Docker 跨容器部署（SnowLuma / NapCat + AstrBot）发送本子 PDF/ZIP 与 R18 DOCX 报 `ENOENT: realpath` 异常**：
+  - 为 OneBot（`aiocqhttp`）新增三级跨容器自适应文件传输链路：优先通过 **`upload_file_stream` 128 KiB 分片流式上传**（携带 `stream_id`、`chunk_data`、`chunk_index`、`total_chunks`、`expected_sha256`、`is_complete=True`），落盘至协议端容器后使用返回的 `file_path` 投递群/私聊文件，彻底消除共享目录依赖。
+  - 若协议端不支持流式上传，自动缓存探测结果并无缝回退至标准 `File` 组件与 `base64://` 直传；配置页新增 `onebot_file_transport` 与 `stream_chunk_kb` 可选项。
+  - 捕获所有文件发送异常并输出清晰中文排障提示，不再向聊天窗口抛出未捕获的 `ActionFailed` 堆栈。
+
 ## v1.0.3
 - **彻底修复 `/随机本子` 因 `api.atri.rodeo` DNS 失效与旧 JM 域名过期导致的拉取失败**：
   - 内置 **JM 云端动态域名自动发现机制**（优先北京 BytePlus 国内直连节点 + 香港/新加坡备节点，纯 Python AES-256-ECB 自动解密 `newsvr-2025.txt`）：当本地/旧配置中的 JM 域名全部失效时自动拉取现网最新可用线路并无缝重试自愈。

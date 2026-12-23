@@ -215,6 +215,19 @@
     "default": true,
     "hint": "仅在 auto_revoke_delay > 0 时生效"
   },
+  "onebot_file_transport": {
+    "description": "OneBot 跨容器文件传输策略",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "stream", "local", "base64"],
+    "hint": "auto=优先走 SnowLuma/NapCat 的 upload_file_stream 分片流式上传（彻底解决 Docker 跨容器 ENOENT），不支持时自动回退标准 File 与 base64://"
+  },
+  "stream_chunk_kb": {
+    "description": "流式上传单分片大小（KiB）",
+    "type": "int",
+    "default": 128,
+    "hint": "范围 32~512，默认 128 KiB 兼顾跨容器大文件传输速度与 WebSocket 帧稳定性"
+  },
   "http_proxy": {
     "description": "HTTP 代理地址（可选）",
     "type": "string",
