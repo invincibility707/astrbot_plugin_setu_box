@@ -10,7 +10,7 @@ from .models import CustomDoujinshiApi, CustomSetuApi
 
 PLUGIN_ID = "astrbot_plugin_setu_box"
 PLUGIN_DISPLAY_NAME = "涩图本子盒子"
-PLUGIN_VERSION = "v1.0.5"
+PLUGIN_VERSION = "v1.0.14"
 DEFAULT_ATRI_API_URL = "https://api.atri.rodeo/v1/doujinshi/random"
 
 DEFAULT_TAG_ALIASES: Dict[str, str] = {
@@ -38,6 +38,7 @@ VALID_RATING_MODES = ("sfw", "mix", "r18")
 VALID_ACCESS_MODES = ("blacklist", "whitelist")
 VALID_SETU_API_TYPES = ("all", "lolicon", "sexnyan", "custom")
 VALID_DELIVERY_MODES = ("auto", "direct", "forward")
+VALID_IMAGE_QUALITIES = ("original", "regular", "small")
 VALID_DOUJINSHI_SOURCES = ("auto", "atri", "jm", "custom")
 VALID_DOUJINSHI_FORMATS = ("pdf", "zip")
 VALID_ONEBOT_FILE_TRANSPORTS = ("auto", "stream", "local", "base64")
@@ -63,6 +64,19 @@ def _as_int(raw: Any, default: int, minimum: int, maximum: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(minimum, min(maximum, val))
+
+
+def normalize_doujinshi_max_pages(raw: Any, default: int = 100) -> int:
+    """Normalize doujinshi_max_pages: 0 means unlimited; positive integers clamped to [5, 1000]."""
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return 0
+    return max(5, min(1000, val))
 
 
 def _as_choice(raw: Any, default: str, choices: tuple[str, ...]) -> str:
@@ -135,6 +149,7 @@ class PluginSettings:
     exclude_ai_default: bool = True
     setu_max_count: int = 5
     setu_delivery_mode: str = "auto"
+    setu_image_quality: str = "regular"
     r18_docx_mode: bool = True
     anti_hash_perturb: bool = True
     setu_cooldown_seconds: int = 15
@@ -146,7 +161,7 @@ class PluginSettings:
     jm_cdn_domain: str = "cdn-msp.jmdanjonproxy.xyz"
     doujinshi_format: str = "pdf"
     doujinshi_password: str = ""
-    doujinshi_max_pages: int = 80
+    doujinshi_max_pages: int = 100
     doujinshi_max_file_mb: int = 35
     doujinshi_download_concurrency: int = 4
     doujinshi_cooldown_seconds: int = 60
@@ -155,6 +170,7 @@ class PluginSettings:
     auto_revoke_delay: int = 120
     auto_revoke_setu: bool = True
     auto_revoke_doujinshi: bool = True
+    auto_delete_group_file_on_revoke: bool = True
     onebot_file_transport: str = "auto"
     stream_chunk_kb: int = 128
 
@@ -204,6 +220,7 @@ class PluginSettings:
             exclude_ai_default=_as_bool(data.get("exclude_ai_default"), True),
             setu_max_count=_as_int(data.get("setu_max_count"), 5, 1, 10),
             setu_delivery_mode=_as_choice(data.get("setu_delivery_mode"), "auto", VALID_DELIVERY_MODES),
+            setu_image_quality=_as_choice(data.get("setu_image_quality"), "regular", VALID_IMAGE_QUALITIES),
             r18_docx_mode=_as_bool(data.get("r18_docx_mode"), True),
             anti_hash_perturb=_as_bool(data.get("anti_hash_perturb"), True),
             setu_cooldown_seconds=_as_int(data.get("setu_cooldown_seconds"), 15, 0, 3600),
@@ -218,7 +235,7 @@ class PluginSettings:
             jm_cdn_domain=str(data.get("jm_cdn_domain", "cdn-msp.jmdanjonproxy.xyz")).strip(),
             doujinshi_format=_as_choice(data.get("doujinshi_format"), "pdf", VALID_DOUJINSHI_FORMATS),
             doujinshi_password=str(data.get("doujinshi_password") or "").strip(),
-            doujinshi_max_pages=_as_int(data.get("doujinshi_max_pages"), 80, 5, 300),
+            doujinshi_max_pages=normalize_doujinshi_max_pages(data.get("doujinshi_max_pages"), 100),
             doujinshi_max_file_mb=_as_int(data.get("doujinshi_max_file_mb"), 35, 5, 200),
             doujinshi_download_concurrency=_as_int(
                 data.get("doujinshi_download_concurrency"), 4, 1, 12
@@ -228,6 +245,7 @@ class PluginSettings:
             auto_revoke_delay=_as_int(data.get("auto_revoke_delay"), 120, 0, 86400),
             auto_revoke_setu=_as_bool(data.get("auto_revoke_setu"), True),
             auto_revoke_doujinshi=_as_bool(data.get("auto_revoke_doujinshi"), True),
+            auto_delete_group_file_on_revoke=_as_bool(data.get("auto_delete_group_file_on_revoke"), True),
             onebot_file_transport=_as_choice(
                 data.get("onebot_file_transport"), "auto", VALID_ONEBOT_FILE_TRANSPORTS
             ),
@@ -263,6 +281,7 @@ class PluginSettings:
             "exclude_ai_default": self.exclude_ai_default,
             "setu_max_count": self.setu_max_count,
             "setu_delivery_mode": self.setu_delivery_mode,
+            "setu_image_quality": self.setu_image_quality,
             "r18_docx_mode": self.r18_docx_mode,
             "anti_hash_perturb": self.anti_hash_perturb,
             "setu_cooldown_seconds": self.setu_cooldown_seconds,
@@ -277,6 +296,7 @@ class PluginSettings:
             "auto_revoke_delay": self.auto_revoke_delay,
             "auto_revoke_setu": self.auto_revoke_setu,
             "auto_revoke_doujinshi": self.auto_revoke_doujinshi,
+            "auto_delete_group_file_on_revoke": self.auto_delete_group_file_on_revoke,
             "http_proxy_configured": bool(self.http_proxy),
             "http_timeout_seconds": self.http_timeout_seconds,
             "source_cooldown_seconds": self.source_cooldown_seconds,

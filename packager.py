@@ -31,23 +31,50 @@ _PDF_PADDING = bytes(
 )
 
 
-def perturb_image_bytes(raw: bytes) -> bytes:
-    """Apply an imperceptible 1px corner delta & strip EXIF to change file hash (anti-hash)."""
+def process_setu_image_bytes(
+    raw: bytes,
+    *,
+    quality_tier: str = "regular",
+    anti_hash: bool = True,
+) -> bytes:
+    """Apply quality-tier resizing (for oversized single-URL sources) and optional anti-hash perturbation."""
+    tier = (quality_tier or "regular").strip().lower()
+    if tier == "small":
+        max_side, jpeg_q, subsampling = 720, 86, 2
+    elif tier == "original":
+        max_side, jpeg_q, subsampling = 0, 96, 0
+    else:
+        max_side, jpeg_q, subsampling = 1440, 92, 1
+
     try:
         with Image.open(BytesIO(raw)) as src:
-            # Preserve animated GIF frames by appending harmless trailing comment bytes
+            # Preserve animated GIF frames cleanly
             if getattr(src, "is_animated", False) and src.format == "GIF":
+                if not anti_hash:
+                    return raw
                 salt = bytes([random.randint(33, 126) for _ in range(6)])
                 if raw.endswith(b"\x3b"):
                     return raw[:-1] + b"\x21\xfe\x06" + salt + b"\x00\x3b"
                 return raw + salt
 
+            src_fmt = (src.format or "").upper()
+            w, h = src.size
+            needs_resize = max_side > 0 and max(w, h) > max_side
+            if not needs_resize and not anti_hash:
+                return raw
+
             has_alpha = src.mode in ("RGBA", "LA") or (
                 src.mode == "P" and "transparency" in src.info
             )
             img = src.convert("RGBA" if has_alpha else "RGB")
-            w, h = img.size
-            if w > 0 and h > 0:
+            if needs_resize:
+                scale = max_side / float(max(w, h))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                w, h = img.size
+
+            if anti_hash and w > 0 and h > 0:
                 px = img.load()
                 cx = random.choice((0, w - 1))
                 cy = random.choice((0, h - 1))
@@ -63,14 +90,19 @@ def perturb_image_bytes(raw: bytes) -> bytes:
                     px[cx, cy] = (r, g, b)
 
             out = BytesIO()
-            if has_alpha:
+            if has_alpha or (tier == "original" and src_fmt == "PNG"):
                 img.save(out, format="PNG", optimize=False)
             else:
-                img.save(out, format="JPEG", quality=93, subsampling=1)
+                img.save(out, format="JPEG", quality=jpeg_q, subsampling=subsampling)
             return out.getvalue()
     except Exception as exc:
-        logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 防哈希微扰处理回退原图: {exc}")
+        logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 图片清晰度/防哈希处理回退原图: {exc}")
         return raw
+
+
+def perturb_image_bytes(raw: bytes) -> bytes:
+    """Apply an imperceptible 1px corner delta & strip EXIF to change file hash (anti-hash)."""
+    return process_setu_image_bytes(raw, quality_tier="original", anti_hash=True)
 
 
 def _prepare_docx_image(raw: bytes, anti_hash: bool) -> Tuple[bytes, str, int, int]:

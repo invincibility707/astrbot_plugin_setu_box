@@ -16,7 +16,7 @@ from .jm_crypto import (
     descramble_jm_image,
     jm_auth_headers,
 )
-from .models import CustomDoujinshiApi, DoujinshiSearchItem, DoujinshiWork
+from .models import CustomDoujinshiApi, DoujinshiSearchBatch, DoujinshiSearchItem, DoujinshiWork
 from .safety import is_content_safe
 from .setu_providers import extract_dot_path
 from .settings import DEFAULT_ATRI_API_URL, DEFAULT_JM_DOMAINS, PLUGIN_DISPLAY_NAME, PluginSettings
@@ -295,24 +295,39 @@ class DoujinshiAggregator:
             cdn = f"https://{cdn}"
         return cdn.rstrip("/")
 
-    async def search_jm(
+    async def search_jm_batch(
         self,
         keyword: str,
         *,
-        page: int = 1,
-        limit: int = 8,
+        api_page: int = 1,
         custom_blocked_tags: Sequence[str] = (),
         domains: Optional[Sequence[str]] = None,
-    ) -> List[DoujinshiSearchItem]:
+    ) -> DoujinshiSearchBatch:
+        page_num = max(1, int(api_page or 1))
         data, active_domain = await self._jm_api_get(
             "/search",
-            params={"search_query": keyword, "page": page, "o": "mr"},
+            params={"search_query": keyword, "page": page_num, "o": "mr"},
             domains=domains,
         )
         content = data.get("content") if isinstance(data, dict) else data
-        if not isinstance(content, list):
-            return []
+        total_hint = 0
+        if isinstance(data, dict):
+            raw_total = data.get("total")
+            try:
+                total_hint = max(0, int(raw_total))
+            except (TypeError, ValueError):
+                total_hint = 0
 
+        if not isinstance(content, list):
+            return DoujinshiSearchBatch(
+                items=[],
+                api_page=page_num,
+                raw_count=0,
+                total_hint=total_hint,
+                has_more_api=False,
+            )
+
+        raw_count = len(content)
         cdn_base = await self._resolve_jm_cdn_base(active_domain)
         items: List[DoujinshiSearchItem] = []
         for entry in content:
@@ -343,12 +358,41 @@ class DoujinshiAggregator:
                     category=category,
                     cover_url=cover_url,
                     tags=tags,
-                    pages=int(entry.get("total_views") or 0) if False else int(entry.get("pages") or 0),
+                    pages=int(entry.get("pages") or 0),
                 )
             )
-            if len(items) >= limit:
-                break
-        return items
+
+        if raw_count == 0:
+            has_more_api = False
+        elif total_hint > 0:
+            has_more_api = raw_count < total_hint
+        else:
+            has_more_api = raw_count >= 20
+
+        return DoujinshiSearchBatch(
+            items=items,
+            api_page=page_num,
+            raw_count=raw_count,
+            total_hint=total_hint,
+            has_more_api=has_more_api,
+        )
+
+    async def search_jm(
+        self,
+        keyword: str,
+        *,
+        page: int = 1,
+        limit: int = 8,
+        custom_blocked_tags: Sequence[str] = (),
+        domains: Optional[Sequence[str]] = None,
+    ) -> List[DoujinshiSearchItem]:
+        batch = await self.search_jm_batch(
+            keyword,
+            api_page=page,
+            custom_blocked_tags=custom_blocked_tags,
+            domains=domains,
+        )
+        return batch.items[: max(1, limit)]
 
     async def fetch_jm_album(
         self,
@@ -524,7 +568,10 @@ class DoujinshiAggregator:
     ) -> Tuple[List[bytes], int, int]:
         """Concurrently download & descramble comic pages; returns (ordered_pages, failed_count, truncated_count)."""
         total_orig = len(work.page_urls)
-        target_urls = work.page_urls[: max(1, max_pages)]
+        if max_pages <= 0:
+            target_urls = list(work.page_urls)
+        else:
+            target_urls = work.page_urls[:max_pages]
         truncated = max(0, total_orig - len(target_urls))
         sem = asyncio.Semaphore(max(1, concurrency))
         aid_int = int(work.chapter_id) if work.chapter_id.isdigit() else (

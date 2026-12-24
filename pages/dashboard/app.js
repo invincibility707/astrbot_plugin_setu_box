@@ -221,7 +221,7 @@
     const setuApis = state.custom_setu_apis || [];
     const djApis = state.custom_doujinshi_apis || [];
 
-    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.5";
+    document.getElementById("version-pill").textContent = (state.plugin && state.plugin.version) || "v1.0.14";
     document.getElementById("kpi-rating").textContent = String(settings.default_rating_mode || "sfw").toUpperCase();
     document.getElementById("kpi-sessions").textContent = String(sessions.length);
     document.getElementById("kpi-cooling").textContent = String(sources.filter((s) => s.cooling_down).length);
@@ -233,6 +233,7 @@
     document.getElementById("count-custom").textContent = String(setuApis.length + djApis.length);
     document.getElementById("count-revokes").textContent = String(revokes.length);
 
+    renderDoujinshiLimitCard();
     renderSessionsTable();
     renderSourcesTable();
     renderJmDomainChips();
@@ -243,6 +244,33 @@
 
     document.getElementById("custom-setu-json").value = JSON.stringify(setuApis, null, 2);
     document.getElementById("custom-dj-json").value = JSON.stringify(djApis, null, 2);
+  }
+
+  function renderDoujinshiLimitCard() {
+    const settings = state.settings || {};
+    const rawLimit = settings.doujinshi_max_pages;
+    const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit) ? rawLimit : 100;
+    const overridden = Boolean(settings.doujinshi_max_pages_overridden);
+
+    const badge = document.getElementById("dj-limit-badge");
+    const srcBadge = document.getElementById("dj-limit-source-badge");
+    const input = document.getElementById("dj-max-pages-input");
+
+    if (badge) {
+      badge.textContent = limit <= 0 ? "不限页数" : `${limit} 页`;
+    }
+    if (srcBadge) {
+      srcBadge.textContent = overridden ? "控制台热覆盖" : "跟随插件配置";
+      srcBadge.className = overridden ? "badge badge-ok" : "badge badge-muted";
+    }
+    if (input && document.activeElement !== input) {
+      input.value = String(limit);
+    }
+
+    document.querySelectorAll("[data-dj-preset]").forEach((btn) => {
+      const val = Number(btn.getAttribute("data-dj-preset"));
+      btn.classList.toggle("is-active", val === limit);
+    });
   }
 
   function renderSessionsTable() {
@@ -258,10 +286,13 @@
 
     if (!list.length) {
       tbody.innerHTML =
-        '<tr><td colspan="8" class="empty-cell">暂无匹配的会话覆盖策略，点击右上角「+ 新增会话策略」快速配置</td></tr>';
+        '<tr><td colspan="9" class="empty-cell">暂无匹配的会话覆盖策略，点击右上角「+ 新增会话策略」快速配置</td></tr>';
       return;
     }
 
+    const qualityLabels = { original: "原图", regular: "高清", small: "省流" };
+    const globalQuality = String((state.settings && state.settings.setu_image_quality) || "regular").toLowerCase();
+    const globalQualityLabel = qualityLabels[globalQuality] || "高清";
     const globalDelay = Number((state.settings && state.settings.auto_revoke_delay) || 0);
     const globalRevokeOn = globalDelay > 0 && Boolean(
       (state.settings && state.settings.auto_revoke_setu) || (state.settings && state.settings.auto_revoke_doujinshi)
@@ -271,6 +302,13 @@
       .map((s) => {
         const sid = esc(s.session_id);
         const mode = String(s.rating_mode || "sfw").toLowerCase();
+        const qVal = s.image_quality_override ? String(s.image_quality_override).toLowerCase() : "";
+        let qClass = "is-inherit";
+        let qLabel = `跟随全局 (${globalQualityLabel})`;
+        if (qVal && qualityLabels[qVal]) {
+          qClass = `qual-${qVal}`;
+          qLabel = qualityLabels[qVal];
+        }
         const revState = s.auto_revoke_override;
         const effDelay =
           s.auto_revoke_delay_override !== null && s.auto_revoke_delay_override !== undefined && Number(s.auto_revoke_delay_override) > 0
@@ -316,6 +354,11 @@
               <button type="button" class="inline-toggle ${s.allow_setu ? "is-on" : "is-off"}" data-toggle-field="allow_setu" data-sid="${sid}">色图 ${s.allow_setu ? "✓" : "✕"}</button>
               <button type="button" class="inline-toggle ${s.allow_doujinshi ? "is-on" : "is-off"}" data-toggle-field="allow_doujinshi" data-sid="${sid}">本子 ${s.allow_doujinshi ? "✓" : "✕"}</button>
             </div>
+          </td>
+          <td>
+            <button type="button" class="inline-toggle ${qClass}" data-cycle-quality="${sid}" title="点击循环切换清晰度：跟随全局 / 原图 / 高清 / 省流">
+              ${esc(qLabel)}
+            </button>
           </td>
           <td>
             <button type="button" class="inline-toggle ${revClass}" data-toggle-revoke="${sid}" title="点击快速切换自动撤回开关（编辑弹窗可还原跟随全局）">
@@ -481,6 +524,7 @@
     idInput.readOnly = Boolean(existing);
     document.getElementById("sess-rating").value = existing ? existing.rating_mode : "sfw";
     document.getElementById("sess-delivery").value = (existing && existing.delivery_mode_override) || "";
+    document.getElementById("sess-quality").value = (existing && existing.image_quality_override) || "inherit";
     document.getElementById("sess-docx").value =
       existing && existing.r18_docx_override !== null && existing.r18_docx_override !== undefined
         ? String(existing.r18_docx_override)
@@ -586,6 +630,22 @@
     }
   }
 
+  async function saveDoujinshiMaxPages(value) {
+    if (!Number.isInteger(value) || (value !== 0 && (value < 5 || value > 1000))) {
+      showToast("单本页数上限需为 0（不限）或 5~1000 之间的整数", true);
+      return false;
+    }
+    try {
+      await apiPost("settings/save", { doujinshi_max_pages: value });
+      showToast(value === 0 ? "已保存：单本页数不限" : `已保存：单本页数上限 ${value} 页`);
+      await refreshAll(true);
+      return true;
+    } catch (err) {
+      showToast(`保存单本页数上限失败：${err.message}`, true);
+      return false;
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Event Bindings
   // -------------------------------------------------------------------------
@@ -600,18 +660,37 @@
       renderSessionsTable();
     });
 
+    document.getElementById("dj-max-pages-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const raw = document.getElementById("dj-max-pages-input").value.trim();
+      if (raw === "") {
+        showToast("请输入 0（不限）或 5~1000 之间的整数", true);
+        return;
+      }
+      await saveDoujinshiMaxPages(Number(raw));
+    });
+
+    document.querySelectorAll("[data-dj-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const val = Number(btn.getAttribute("data-dj-preset"));
+        await saveDoujinshiMaxPages(val);
+      });
+    });
+
     document.getElementById("sess-auto-revoke").addEventListener("change", syncRevokeDelayDim);
 
     // Session modal form submit
     document.getElementById("session-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const docxVal = document.getElementById("sess-docx").value;
+      const qualityVal = document.getElementById("sess-quality").value;
       const autoRevVal = document.getElementById("sess-auto-revoke").value;
       const revokeRaw = document.getElementById("sess-revoke").value.trim();
       const payload = {
         session_id: document.getElementById("sess-id").value.trim(),
         rating_mode: document.getElementById("sess-rating").value,
         delivery_mode_override: document.getElementById("sess-delivery").value || null,
+        image_quality_override: qualityVal === "inherit" ? null : qualityVal,
         r18_docx_override: docxVal === "inherit" ? null : docxVal === "true",
         auto_revoke_override: autoRevVal === "inherit" ? null : autoRevVal === "true",
         auto_revoke_delay_override: revokeRaw === "" ? null : Number(revokeRaw),
@@ -627,6 +706,24 @@
     // Sessions table inline quick actions
     const sessTbody = document.getElementById("sessions-tbody");
     sessTbody.addEventListener("click", async (ev) => {
+      const qualBtn = ev.target.closest("[data-cycle-quality]");
+      if (qualBtn) {
+        const sid = qualBtn.getAttribute("data-cycle-quality");
+        const found = (state.sessions || []).find((s) => s.session_id === sid);
+        if (found) {
+          const cycle = [null, "original", "regular", "small"];
+          const labelMap = { original: "原图", regular: "高清", small: "省流" };
+          const cur = found.image_quality_override || null;
+          const nextIdx = (cycle.indexOf(cur) + 1) % cycle.length;
+          const nextVal = cycle[nextIdx];
+          await saveSessionPayload(
+            { ...found, image_quality_override: nextVal },
+            `已将 ${sid} 清晰度设为：${nextVal ? labelMap[nextVal] : "跟随全局"}`
+          );
+        }
+        return;
+      }
+
       const revBtn = ev.target.closest("[data-toggle-revoke]");
       if (revBtn) {
         const sid = revBtn.getAttribute("data-toggle-revoke");

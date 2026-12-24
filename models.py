@@ -21,7 +21,24 @@ class SetuArtwork:
     height: int = 0
     tags: List[str] = field(default_factory=list)
     original_url: str = ""
+    regular_url: str = ""
+    small_url: str = ""
     ext: str = "jpg"
+
+    def candidate_urls(self, quality: str = "regular") -> List[str]:
+        tier = (quality or "regular").strip().lower()
+        if tier == "original":
+            order = (self.original_url, self.url, self.regular_url, self.small_url)
+        elif tier == "small":
+            order = (self.small_url, self.regular_url, self.url, self.original_url)
+        else:
+            order = (self.regular_url, self.url, self.original_url, self.small_url)
+        out: List[str] = []
+        for u in order:
+            clean = (u or "").strip()
+            if clean and clean not in out:
+                out.append(clean)
+        return out
 
     def dedup_key(self) -> str:
         if self.pid:
@@ -80,6 +97,17 @@ class DoujinshiSearchItem:
 
 
 @dataclass
+class DoujinshiSearchBatch:
+    """One upstream JM /search API page response with pagination metadata."""
+
+    items: List[DoujinshiSearchItem]
+    api_page: int = 1
+    raw_count: int = 0
+    total_hint: int = 0
+    has_more_api: bool = False
+
+
+@dataclass
 class SessionPolicy:
     """Per-session governance policy persisted in SQLite."""
 
@@ -90,6 +118,7 @@ class SessionPolicy:
     allow_doujinshi: bool = True
     r18_docx_override: Optional[bool] = None
     delivery_mode_override: Optional[str] = None  # auto | direct | forward
+    image_quality_override: Optional[str] = None  # None=inherit | original | regular | small
     auto_revoke_override: Optional[bool] = None  # None=inherit | True=force on | False=force off
     auto_revoke_delay_override: Optional[int] = None
     note: str = ""
@@ -104,6 +133,7 @@ class SessionPolicy:
             "allow_doujinshi": self.allow_doujinshi,
             "r18_docx_override": self.r18_docx_override,
             "delivery_mode_override": self.delivery_mode_override,
+            "image_quality_override": self.image_quality_override,
             "auto_revoke_override": self.auto_revoke_override,
             "auto_revoke_delay_override": self.auto_revoke_delay_override,
             "note": self.note,

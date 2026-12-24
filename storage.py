@@ -15,6 +15,7 @@ from .settings import (
     PLUGIN_DISPLAY_NAME,
     PluginSettings,
     VALID_DELIVERY_MODES,
+    VALID_IMAGE_QUALITIES,
     VALID_RATING_MODES,
 )
 
@@ -51,6 +52,7 @@ class GovernanceStore:
                     allow_doujinshi INTEGER NOT NULL DEFAULT 1,
                     r18_docx_override INTEGER,
                     delivery_mode_override TEXT,
+                    image_quality_override TEXT,
                     auto_revoke_override INTEGER,
                     auto_revoke_delay_override INTEGER,
                     note TEXT NOT NULL DEFAULT '',
@@ -94,13 +96,15 @@ class GovernanceStore:
                 CREATE INDEX IF NOT EXISTS idx_recent_session ON recent_sent(session_id, sent_at DESC);
                 """
             )
-            # Seamless schema migration for pre-v1.0.5 SQLite databases
+            # Seamless schema migrations for older SQLite databases
             cols = {
                 str(r["name"])
                 for r in cur.execute("PRAGMA table_info(session_policies)").fetchall()
             }
             if "auto_revoke_override" not in cols:
                 cur.execute("ALTER TABLE session_policies ADD COLUMN auto_revoke_override INTEGER")
+            if "image_quality_override" not in cols:
+                cur.execute("ALTER TABLE session_policies ADD COLUMN image_quality_override TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -122,6 +126,7 @@ class GovernanceStore:
             allow_doujinshi=bool(row["allow_doujinshi"]),
             r18_docx_override=None if row["r18_docx_override"] is None else bool(row["r18_docx_override"]),
             delivery_mode_override=row["delivery_mode_override"],
+            image_quality_override=row["image_quality_override"],
             auto_revoke_override=(
                 None if row["auto_revoke_override"] is None else bool(row["auto_revoke_override"])
             ),
@@ -151,18 +156,24 @@ class GovernanceStore:
             if policy.delivery_mode_override in VALID_DELIVERY_MODES
             else None
         )
+        quality = (
+            policy.image_quality_override
+            if policy.image_quality_override in VALID_IMAGE_QUALITIES
+            else None
+        )
         now = time.time()
         policy.rating_mode = rating
         policy.delivery_mode_override = delivery
+        policy.image_quality_override = quality
         policy.updated_at = now
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO session_policies (
                     session_id, enabled, rating_mode, allow_setu, allow_doujinshi,
-                    r18_docx_override, delivery_mode_override, auto_revoke_override,
-                    auto_revoke_delay_override, note, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    r18_docx_override, delivery_mode_override, image_quality_override,
+                    auto_revoke_override, auto_revoke_delay_override, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     enabled = excluded.enabled,
                     rating_mode = excluded.rating_mode,
@@ -170,6 +181,7 @@ class GovernanceStore:
                     allow_doujinshi = excluded.allow_doujinshi,
                     r18_docx_override = excluded.r18_docx_override,
                     delivery_mode_override = excluded.delivery_mode_override,
+                    image_quality_override = excluded.image_quality_override,
                     auto_revoke_override = excluded.auto_revoke_override,
                     auto_revoke_delay_override = excluded.auto_revoke_delay_override,
                     note = excluded.note,
@@ -183,6 +195,7 @@ class GovernanceStore:
                     int(policy.allow_doujinshi),
                     None if policy.r18_docx_override is None else int(policy.r18_docx_override),
                     policy.delivery_mode_override,
+                    policy.image_quality_override,
                     None if policy.auto_revoke_override is None else int(policy.auto_revoke_override),
                     policy.auto_revoke_delay_override,
                     policy.note,
@@ -418,6 +431,22 @@ class GovernanceStore:
                 (key, json.dumps(value, ensure_ascii=False), time.time()),
             )
             self._conn.commit()
+
+    def delete_kv(self, key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM kv_overrides WHERE key = ?", (key,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def get_effective_doujinshi_max_pages(self, settings: PluginSettings) -> int:
+        override = self.get_kv("doujinshi_max_pages")
+        if override is not None and not isinstance(override, bool):
+            try:
+                val = int(override)
+                return 0 if val <= 0 else max(5, min(1000, val))
+            except (TypeError, ValueError):
+                pass
+        return settings.doujinshi_max_pages
 
     def get_effective_tag_aliases(self, settings: PluginSettings) -> Dict[str, str]:
         merged = dict(settings.tag_aliases)

@@ -383,9 +383,9 @@ def _menu_sections(
             "核心指令",
             (124, 199, 255),
             [
-                ("/色图", "/涩图 · /setu", "[数] [标签] [r18]", "多源拉取动漫插画，自动防风控", setu_off),
+                ("/色图", "/涩图 · /setu", "[数] [标签] [r18] [原图|高清|省流]", "多源拉取动漫插画，支持清晰度与防风控", setu_off),
                 ("/本子", "/随机本子", "[标签] [pdf|zip]", "随机拉取本子并打包发送", dj_off),
-                ("/搜本子", "/查本子", "<关键词>", "搜索本子并生成带封面序号选本卡", dj_off),
+                ("/搜本子", "/查本子", "<关键词> [页码]", "搜本生成选本卡，支持翻页与序号下载", dj_off),
                 ("/jm", "/车牌", "<ID> [章节] [zip]", "车牌号直取并自动切片还原打包", dj_off),
                 ("/色图状态", "/涩图状态", "", "查看当前会话分级与数据源健康状态", False),
                 ("/色图帮助", "/涩图帮助", "", "展示本指令速查卡片", False),
@@ -662,12 +662,26 @@ def render_help_menu(
 # ---------------------------------------------------------------------------
 # 2. Visual Search Results Card (/搜本子)
 # ---------------------------------------------------------------------------
-def format_search_results_text(keyword: str, items: Sequence[DoujinshiSearchItem]) -> str:
-    lines = [f"【搜本子结果：{keyword}】共 {len(items)} 条："]
+def format_search_results_text(
+    keyword: str,
+    items: Sequence[DoujinshiSearchItem],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+    has_prev: bool = False,
+    has_next: bool = False,
+    has_more_unknown: bool = False,
+) -> str:
+    page_tag = f"第 {page}/{max(page, total_pages)}{'+' if has_more_unknown else ''} 页"
+    lines = [f"【搜本子结果：{keyword} · {page_tag}】本页 {len(items)} 条："]
     for idx, item in enumerate(items, start=1):
         author_part = f" | {item.author}" if item.author else ""
         lines.append(f"{idx}. [JM{item.work_id}] {item.title}{author_part}")
-    lines.append("\n直接回复序号（如 1）即可打包下载，或使用 /jm <车牌号>。")
+    nav_parts = ["直接回复序号（如 1）打包下载"]
+    if has_prev or has_next or total_pages > 1:
+        nav_parts.append("回复「下一页 / 上一页 / 第N页」翻页")
+    nav_parts.append("回复「取消」关闭，或使用 /jm <车牌号>")
+    lines.append("\n" + "，".join(nav_parts) + "。")
     return "\n".join(lines)
 
 
@@ -676,6 +690,12 @@ def render_search_results_card(
     items: Sequence[DoujinshiSearchItem],
     covers: Optional[Dict[str, bytes]] = None,
     custom_font_path: str = "",
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+    has_prev: bool = False,
+    has_next: bool = False,
+    has_more_unknown: bool = False,
 ) -> bytes:
     title_font = load_font(30, bold=True, custom_path=custom_font_path)
     sub_font = load_font(16, bold=False, custom_path=custom_font_path)
@@ -702,11 +722,41 @@ def render_search_results_card(
         outline=(68, 86, 130, 255),
         width=2,
     )
-    header_title = fit_text(draw, f"搜本子 · {keyword}", title_font, width - pad * 2 - 180)
-    draw.text((pad + 22, 30), header_title, font=title_font, fill=(246, 248, 255, 255))
+    page_label = f"第 {page}/{max(page, total_pages)}{'+' if has_more_unknown else ''} 页"
+    is_paginated = total_pages > 1 or has_next or has_prev or has_more_unknown
+    pill_w = 148
+    pill_x1 = width - pad - 18
+    pill_x0 = pill_x1 - pill_w
+    pill_y0, pill_y1 = 30, 66
+    draw.rounded_rectangle(
+        (pill_x0, pill_y0, pill_x1, pill_y1),
+        radius=10,
+        fill=(32, 44, 70, 255),
+        outline=(124, 199, 255, 235),
+        width=1,
+    )
+    draw_supersampled_badge_text(
+        img,
+        ((pill_x0 + pill_x1) // 2, (pill_y0 + pill_y1) // 2),
+        page_label,
+        base_size=18,
+        fill=(216, 238, 255, 255),
+        stroke_fill=(12, 18, 32, 255),
+        stroke_width=1.4,
+        auto_shrink=False,
+        custom_font_path=custom_font_path,
+    )
+
+    header_title = fit_text(draw, f"搜本子 · {keyword}", title_font, width - pad * 2 - pill_w - 48)
+    draw.text((pad + 22, 28), header_title, font=title_font, fill=(246, 248, 255, 255))
+    sub_text = (
+        f"本页 {len(shown)} 部合规作品 · 回复 1~{len(shown)} 立即打包 · 回复「下一页 / 上一页 / 第N页」翻页"
+        if is_paginated
+        else f"匹配到 {len(shown)} 部安全合规作品 · 回复数字序号（1~{len(shown)}）立即打包下载"
+    )
     draw.text(
         (pad + 22, 68),
-        f"匹配到 {len(shown)} 部安全合规作品 · 回复数字序号（1~{len(shown)}）立即打包下载",
+        fit_text(draw, sub_text, sub_font, width - pad * 2 - pill_w - 48),
         font=sub_font,
         fill=(164, 180, 210, 255),
     )
@@ -825,9 +875,14 @@ def render_search_results_card(
         outline=(52, 66, 98, 255),
         width=1,
     )
+    footer_msg = (
+        f"90 秒内有效（翻页自动续期）· 回复 1~{len(shown)} 选本 · 上一页 / 下一页 / 第N页 / 取消 · 或 /搜本子 <词> <页码>"
+        if is_paginated
+        else f"90 秒内有效 · 回复 1~{len(shown)} 自动下载 · 回复「取消」关闭 · 也可发 /jm <车牌号> [章节]"
+    )
     draw.text(
         (width // 2, y + footer_h // 2 - 2),
-        "提示：60 秒内直接回复序号（如 1）自动下载，也可随时发 /jm <车牌号> [章节]",
+        fit_text(draw, footer_msg, sub_font, width - pad * 2 - 24),
         font=sub_font,
         anchor="mm",
         fill=(188, 204, 232, 255),

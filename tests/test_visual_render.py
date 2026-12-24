@@ -104,7 +104,15 @@ class TestVisualRender(unittest.TestCase):
             ),
         ]
         covers = {"422866": _make_letterboxed_cover((52, 118, 198))}
-        search_png = render_search_results_card("碧蓝档案", items, covers)
+        search_png = render_search_results_card(
+            "碧蓝档案",
+            items,
+            covers,
+            page=2,
+            total_pages=5,
+            has_prev=True,
+            has_next=True,
+        )
         self.assertTrue(search_png.startswith(b"\x89PNG"))
         with Image.open(BytesIO(search_png)) as im:
             self.assertEqual(im.width, 920)

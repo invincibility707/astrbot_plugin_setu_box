@@ -14,6 +14,7 @@ from .settings import (
     PLUGIN_VERSION,
     PluginSettings,
     VALID_DELIVERY_MODES,
+    VALID_IMAGE_QUALITIES,
     VALID_RATING_MODES,
 )
 from .storage import GovernanceStore
@@ -171,6 +172,7 @@ class DashboardApiController:
             (f"/{PLUGIN_ID}/aliases/save", self.handle_aliases_save, ["POST"], "保存标签别名与自定义屏蔽词"),
             (f"/{PLUGIN_ID}/custom_apis/save", self.handle_custom_apis_save, ["POST"], "保存自定义数据源与 JM 域名"),
             (f"/{PLUGIN_ID}/revoke/delete", self.handle_revoke_delete, ["POST"], "取消待执行的自动撤回任务"),
+            (f"/{PLUGIN_ID}/settings/save", self.handle_settings_save, ["POST"], "保存全局运行参数覆盖"),
         ]
         for path, handler, methods, desc in routes:
             try:
@@ -184,6 +186,10 @@ class DashboardApiController:
         return True
 
     def build_overview_payload(self) -> Dict[str, Any]:
+        settings_view = self.settings.to_dashboard_dict()
+        settings_view["doujinshi_max_pages"] = self.store.get_effective_doujinshi_max_pages(self.settings)
+        settings_view["doujinshi_max_pages_config"] = self.settings.doujinshi_max_pages
+        settings_view["doujinshi_max_pages_overridden"] = self.store.get_kv("doujinshi_max_pages") is not None
         return {
             "status": "ok",
             "plugin": {
@@ -191,7 +197,7 @@ class DashboardApiController:
                 "name": PLUGIN_DISPLAY_NAME,
                 "version": PLUGIN_VERSION,
             },
-            "settings": self.settings.to_dashboard_dict(),
+            "settings": settings_view,
             "sources": self.http.list_health(),
             "sessions": [p.to_dict() for p in self.store.list_session_policies()],
             "revoke_queue": [t.to_dict() for t in self.store.list_revoke_tasks(limit=100)],
@@ -220,6 +226,17 @@ class DashboardApiController:
         delivery = str(delivery_raw).strip().lower() if delivery_raw else None
         if delivery and delivery not in VALID_DELIVERY_MODES:
             delivery = None
+
+        quality_raw = body.get("image_quality_override")
+        image_quality: Optional[str] = None
+        if quality_raw not in (None, "", "inherit"):
+            q_clean = str(quality_raw).strip().lower()
+            if q_clean not in VALID_IMAGE_QUALITIES:
+                return _make_json_response(
+                    {"status": "error", "message": f"无效清晰度选项: {q_clean}（支持 original / regular / small）"},
+                    status=400,
+                )
+            image_quality = q_clean
 
         def _parse_tri_bool(raw_val: Any) -> Optional[bool]:
             if raw_val in (None, "", "inherit"):
@@ -254,6 +271,7 @@ class DashboardApiController:
             allow_doujinshi=bool(body.get("allow_doujinshi", True)),
             r18_docx_override=r18_docx,
             delivery_mode_override=delivery,
+            image_quality_override=image_quality,
             auto_revoke_override=auto_revoke,
             auto_revoke_delay_override=delay_val,
             note=str(body.get("note") or "")[:120],
@@ -341,3 +359,40 @@ class DashboardApiController:
             return _make_json_response({"status": "error", "message": "无效 task_id"}, status=400)
         deleted = self.store.delete_revoke_task(task_id)
         return _make_json_response({"status": "ok", "deleted": deleted})
+
+    async def handle_settings_save(self, request: Any = None) -> Any:
+        body = await _read_json_body(request)
+        if "doujinshi_max_pages" not in body:
+            return _make_json_response({"status": "error", "message": "缺少可保存的全局参数"}, status=400)
+
+        raw_val = body.get("doujinshi_max_pages")
+        if raw_val is None or raw_val == "":
+            self.store.delete_kv("doujinshi_max_pages")
+        else:
+            if isinstance(raw_val, bool):
+                return _make_json_response(
+                    {"status": "error", "message": "单本页数上限需为 0（不限）或 5~1000 之间的整数"},
+                    status=400,
+                )
+            try:
+                val = int(raw_val)
+            except (TypeError, ValueError):
+                return _make_json_response(
+                    {"status": "error", "message": "单本页数上限需为 0（不限）或 5~1000 之间的整数"},
+                    status=400,
+                )
+            if val != 0 and not (5 <= val <= 1000):
+                return _make_json_response(
+                    {"status": "error", "message": "单本页数上限需为 0（不限）或 5~1000 之间的整数"},
+                    status=400,
+                )
+            self.store.set_kv("doujinshi_max_pages", val)
+
+        return _make_json_response(
+            {
+                "status": "ok",
+                "doujinshi_max_pages": self.store.get_effective_doujinshi_max_pages(self.settings),
+                "doujinshi_max_pages_config": self.settings.doujinshi_max_pages,
+                "doujinshi_max_pages_overridden": self.store.get_kv("doujinshi_max_pages") is not None,
+            }
+        )

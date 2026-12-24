@@ -23,7 +23,7 @@
         <div class="brand-text">
           <div class="title-row">
             <h1 id="plugin-title">涩图本子盒子</h1>
-            <span id="version-pill" class="badge badge-accent">v1.0.5</span>
+            <span id="version-pill" class="badge badge-accent">v1.0.14</span>
             <span id="conn-badge" class="badge badge-muted">
               <span class="pulse-dot" aria-hidden="true"></span>
               <span id="conn-label">连接中</span>
@@ -103,6 +103,30 @@
         <!-- Tab 1: Sessions (List-first + inline quick toggles + native modal dialog) -->
         <section role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions" tabindex="0">
           <div class="panel-inner">
+            <div class="card card-compact" id="doujinshi-limit-card">
+              <div class="limit-bar">
+                <div class="limit-meta">
+                  <div class="limit-title-row">
+                    <h2>本子单本页数上限</h2>
+                    <span id="dj-limit-badge" class="badge badge-accent">100 页</span>
+                    <span id="dj-limit-source-badge" class="badge badge-muted">跟随插件配置</span>
+                  </div>
+                  <p class="hint">默认 <code>100</code> 页，设为 <code>0</code> 表示不限制页数（仍受体积上限压缩保护），正整数范围 <code>5~1000</code>；修改后无需重启立即生效。</p>
+                </div>
+                <form id="dj-max-pages-form" class="limit-controls">
+                  <div class="preset-group" role="group" aria-label="单本页数快捷预设">
+                    <button type="button" class="btn btn-sm btn-preset" data-dj-preset="100">100 页</button>
+                    <button type="button" class="btn btn-sm btn-preset" data-dj-preset="200">200 页</button>
+                    <button type="button" class="btn btn-sm btn-preset" data-dj-preset="0">不限</button>
+                  </div>
+                  <div class="limit-input-wrap">
+                    <input type="number" id="dj-max-pages-input" class="input-compact-num" min="0" max="1000" step="1" placeholder="100" aria-label="单本最大打包页数">
+                    <button type="submit" class="btn btn-primary btn-sm">保存</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
             <div class="card">
               <div class="card-toolbar">
                 <div>
@@ -123,6 +147,7 @@
                       <th>总开关</th>
                       <th>内容分级</th>
                       <th>模块授权</th>
+                      <th>清晰度</th>
                       <th>是否自动撤回</th>
                       <th>防风控覆盖</th>
                       <th>备注</th>
@@ -328,6 +353,15 @@
             <option value="auto">auto（单张直发 / 多张合并转发）</option>
             <option value="direct">direct（始终直发）</option>
             <option value="forward">forward（始终合并转发）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>色图清晰度覆盖</span>
+          <select id="sess-quality">
+            <option value="inherit">跟随全局默认</option>
+            <option value="original">原图（Original · 高保真）</option>
+            <option value="regular">高清（Regular · ~1200px）</option>
+            <option value="small">省流（Small · ~540px）</option>
           </select>
         </label>
         <label class="field">

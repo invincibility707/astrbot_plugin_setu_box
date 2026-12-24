@@ -32,6 +32,7 @@ from astrbot_plugin_setu_box.packager import (  # noqa: E402
     build_doujinshi_zip,
     build_r18_docx,
     perturb_image_bytes,
+    process_setu_image_bytes,
 )
 from astrbot_plugin_setu_box.safety import (  # noqa: E402
     expand_tags,
@@ -40,6 +41,8 @@ from astrbot_plugin_setu_box.safety import (  # noqa: E402
     parse_doujinshi_args,
     parse_jm_args,
     parse_natural_language,
+    parse_search_doujinshi_args,
+    parse_search_session_reply,
     parse_setu_args,
     sanitize_filename,
 )
@@ -143,6 +146,45 @@ class TestSafetyAndParsers(unittest.TestCase):
         self.assertEqual(safe_name, "bad_name_.pdf")
         self.assertNotIn("..", safe_name)
         self.assertNotIn("/", safe_name)
+
+    def test_search_doujinshi_args_and_session_reply_parsers(self):
+        # Empty input
+        self.assertTrue(parse_search_doujinshi_args("").error)
+
+        # Single numeric token stays keyword (page 1)
+        q_year_only = parse_search_doujinshi_args("2024")
+        self.assertEqual((q_year_only.keyword, q_year_only.page, q_year_only.error), ("2024", 1, ""))
+
+        # Multi-token with year >= 100 keeps year in keyword
+        q_with_year = parse_search_doujinshi_args("碧蓝档案 2024")
+        self.assertEqual((q_with_year.keyword, q_with_year.page, q_with_year.error), ("碧蓝档案 2024", 1, ""))
+
+        # Trailing page formats: bare digit, pN, 第N页
+        q_p2 = parse_search_doujinshi_args("碧蓝档案 2")
+        self.assertEqual((q_p2.keyword, q_p2.page, q_p2.error), ("碧蓝档案", 2, ""))
+        q_p3 = parse_search_doujinshi_args("碧蓝档案 泳装 p3")
+        self.assertEqual((q_p3.keyword, q_p3.page, q_p3.error), ("碧蓝档案 泳装", 3, ""))
+        q_zh = parse_search_doujinshi_args("明日方舟 第4页")
+        self.assertEqual((q_zh.keyword, q_zh.page, q_zh.error), ("明日方舟", 4, ""))
+
+        # Out-of-range page numbers rejected
+        self.assertTrue(parse_search_doujinshi_args("碧蓝档案 0").error)
+        self.assertTrue(parse_search_doujinshi_args("碧蓝档案 p100").error)
+
+        # Session replies
+        self.assertEqual(parse_search_session_reply("下一页").kind, "next")
+        self.assertEqual(parse_search_session_reply("n").kind, "next")
+        self.assertEqual(parse_search_session_reply("上一页").kind, "prev")
+        self.assertEqual(parse_search_session_reply("P").kind, "prev")
+        a_goto = parse_search_session_reply("第3页")
+        self.assertEqual((a_goto.kind, a_goto.target_page), ("goto", 3))
+        a_p5 = parse_search_session_reply("p5")
+        self.assertEqual((a_p5.kind, a_p5.target_page), ("goto", 5))
+        a_pick = parse_search_session_reply("4")
+        self.assertEqual((a_pick.kind, a_pick.target_page), ("pick", 4))
+        self.assertEqual(parse_search_session_reply("取消").kind, "cancel")
+        self.assertIsNone(parse_search_session_reply("/搜本子 碧蓝档案"))
+        self.assertIsNone(parse_search_session_reply("普通聊天消息"))
 
 
 class TestJmCryptoAndDescramble(unittest.TestCase):
@@ -324,11 +366,41 @@ class TestPackagerAndGovernanceStore(unittest.TestCase):
             self.assertEqual(loaded.auto_revoke_delay_override, 90)
 
             loaded.auto_revoke_override = False
+            loaded.image_quality_override = "original"
             store.upsert_session_policy(loaded)
             reloaded = store.get_session_policy("legacy_group")
             self.assertFalse(reloaded.auto_revoke_override)
+            self.assertEqual(reloaded.image_quality_override, "original")
             self.assertEqual(reloaded.auto_revoke_delay_override, 90)
             store.close()
+
+    def test_setu_image_quality_parsing_and_processing(self):
+        # 1. Argument parsing for quality tokens
+        q1 = parse_setu_args("2 碧蓝档案 原图 r18", max_count=5)
+        self.assertEqual((q1.count, q1.tags, q1.requested_rating, q1.requested_quality), (2, ["碧蓝档案"], "r18", "original"))
+        q2 = parse_setu_args("白丝 省流", max_count=5)
+        self.assertEqual((q2.count, q2.tags, q2.requested_quality), (1, ["白丝"], "small"))
+        q3 = parse_setu_args("hd", max_count=5)
+        self.assertEqual((q3.count, q3.tags, q3.requested_quality), (1, [], "regular"))
+
+        # 2. Image quality scaling & original lossless PNG high-fidelity preservation
+        big_buf = BytesIO()
+        Image.new("RGB", (2000, 1000), color=(90, 150, 220)).save(big_buf, format="PNG")
+        big_png = big_buf.getvalue()
+
+        small_out = process_setu_image_bytes(big_png, quality_tier="small", anti_hash=True)
+        with Image.open(BytesIO(small_out)) as im_s:
+            self.assertEqual(im_s.size, (720, 360))
+
+        reg_out = process_setu_image_bytes(big_png, quality_tier="regular", anti_hash=True)
+        with Image.open(BytesIO(reg_out)) as im_r:
+            self.assertEqual(im_r.size, (1440, 720))
+
+        orig_out = process_setu_image_bytes(big_png, quality_tier="original", anti_hash=True)
+        self.assertNotEqual(hashlib.md5(orig_out).hexdigest(), hashlib.md5(big_png).hexdigest())
+        with Image.open(BytesIO(orig_out)) as im_o:
+            self.assertEqual(im_o.size, (2000, 1000))
+            self.assertEqual(im_o.format, "PNG")
 
 
 if __name__ == "__main__":

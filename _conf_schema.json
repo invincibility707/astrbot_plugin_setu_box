@@ -99,6 +99,13 @@
     "options": ["auto", "direct", "forward"],
     "hint": "auto=单张直发、多张走合并转发（OneBot）；direct=全部直发；forward=始终尝试合并转发"
   },
+  "setu_image_quality": {
+    "description": "色图默认清晰度",
+    "type": "string",
+    "default": "regular",
+    "options": ["original", "regular", "small"],
+    "hint": "original=原图高保真；regular=高清（默认，~1200px 兼顾画质与速度）；small=省流（~540px）；支持指令附带「原图/高清/省流」临时覆盖及会话单独配置"
+  },
   "r18_docx_mode": {
     "description": "R18 色图自动封装为 DOCX 发送",
     "type": "bool",
@@ -168,10 +175,10 @@
     "hint": "填写密码后，PDF/ZIP 均会自动加密防和谐，发送文件时随消息告知解压/打开密码"
   },
   "doujinshi_max_pages": {
-    "description": "单本最大打包页数",
+    "description": "单本最大打包页数（0 为不限）",
     "type": "int",
-    "default": 80,
-    "hint": "超出页数将截断至前 N 页并提示，避免超时与内存占用过高"
+    "default": 100,
+    "hint": "默认 100 页；设为 0 表示不限制页数（仍受体积上限压缩保护）；正整数范围 5~1000，也可在 Web 控制台实时热修改"
   },
   "doujinshi_max_file_mb": {
     "description": "本子目标体积上限（MB）",
@@ -214,6 +221,12 @@
     "type": "bool",
     "default": true,
     "hint": "仅在 auto_revoke_delay > 0 时生效"
+  },
+  "auto_delete_group_file_on_revoke": {
+    "description": "自动撤回时同步删除群文件（防永久空间爆满）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，群文件到期撤回时同步调用 delete_group_file 清理本机器人上传的 PDF/ZIP/DOCX，避免占满 QQ 群 10GB 永久空间触发 -403"
   },
   "onebot_file_transport": {
     "description": "OneBot 跨容器文件传输策略",

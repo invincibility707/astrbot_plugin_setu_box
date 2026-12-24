@@ -84,6 +84,27 @@ def _rating_to_int(mode: str) -> int:
     return 0
 
 
+def _pick_quality_url(
+    *,
+    original_url: str,
+    regular_url: str,
+    small_url: str,
+    fallback_url: str,
+    quality: str,
+) -> str:
+    tier = (quality or "regular").strip().lower()
+    if tier == "original":
+        order = (original_url, regular_url, fallback_url, small_url)
+    elif tier == "small":
+        order = (small_url, regular_url, fallback_url, original_url)
+    else:
+        order = (regular_url, fallback_url, original_url, small_url)
+    for u in order:
+        if u:
+            return u
+    return ""
+
+
 class SetuAggregator:
     """Multi-source async Setu engine (Lolicon v2 + SexNyan v2 + Custom JSON APIs)."""
 
@@ -101,12 +122,14 @@ class SetuAggregator:
         tags: Sequence[str],
         rating_mode: str,
         exclude_ai: bool,
+        image_quality: str = "regular",
     ) -> List[SetuArtwork]:
         source_name = "setu:lolicon"
         body: Dict[str, Any] = {
             "r18": _rating_to_int(rating_mode),
             "num": max(1, min(20, count)),
             "excludeAI": bool(exclude_ai),
+            "size": ["original", "regular", "small"],
         }
         if self.settings.pixiv_image_proxy:
             body["proxy"] = self.settings.pixiv_image_proxy
@@ -143,11 +166,21 @@ class SetuAggregator:
             if not isinstance(item, dict):
                 continue
             urls = item.get("urls") if isinstance(item.get("urls"), dict) else {}
-            raw_url = str(urls.get("regular") or urls.get("original") or urls.get("small") or "")
-            if not raw_url:
+            orig_raw = str(urls.get("original") or "").strip()
+            reg_raw = str(urls.get("regular") or "").strip()
+            small_raw = str(urls.get("small") or urls.get("thumb") or "").strip()
+            orig_url = rewrite_pixiv_proxy(orig_raw, self.settings.pixiv_image_proxy) if orig_raw else ""
+            reg_url = rewrite_pixiv_proxy(reg_raw, self.settings.pixiv_image_proxy) if reg_raw else ""
+            small_url = rewrite_pixiv_proxy(small_raw, self.settings.pixiv_image_proxy) if small_raw else ""
+            final_url = _pick_quality_url(
+                original_url=orig_url,
+                regular_url=reg_url,
+                small_url=small_url,
+                fallback_url="",
+                quality=image_quality,
+            )
+            if not final_url:
                 continue
-            final_url = rewrite_pixiv_proxy(raw_url, self.settings.pixiv_image_proxy)
-            orig_url = rewrite_pixiv_proxy(str(urls.get("original") or raw_url), self.settings.pixiv_image_proxy)
             results.append(
                 SetuArtwork(
                     source="lolicon",
@@ -162,7 +195,9 @@ class SetuAggregator:
                     height=int(item.get("height") or 0),
                     tags=_coerce_tags(item.get("tags")),
                     url=final_url,
-                    original_url=orig_url,
+                    original_url=orig_url or final_url,
+                    regular_url=reg_url,
+                    small_url=small_url,
                     ext=str(item.get("ext") or "jpg"),
                 )
             )
@@ -174,6 +209,7 @@ class SetuAggregator:
         count: int,
         tags: Sequence[str],
         rating_mode: str,
+        image_quality: str = "regular",
     ) -> List[SetuArtwork]:
         source_name = "setu:sexnyan"
         params: Dict[str, Any] = {
@@ -209,16 +245,23 @@ class SetuAggregator:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            raw_url = str(
-                extract_dot_path(item, "urls.regular|urls.original|url|img_url") or ""
+            orig_raw = str(extract_dot_path(item, "urls.original") or "").strip()
+            reg_raw = str(extract_dot_path(item, "urls.regular") or "").strip()
+            small_raw = str(extract_dot_path(item, "urls.small|urls.thumb") or "").strip()
+            fallback_raw = str(extract_dot_path(item, "url|img_url") or "").strip()
+            orig_url = rewrite_pixiv_proxy(orig_raw, self.settings.pixiv_image_proxy) if orig_raw else ""
+            reg_url = rewrite_pixiv_proxy(reg_raw, self.settings.pixiv_image_proxy) if reg_raw else ""
+            small_url = rewrite_pixiv_proxy(small_raw, self.settings.pixiv_image_proxy) if small_raw else ""
+            fallback_url = rewrite_pixiv_proxy(fallback_raw, self.settings.pixiv_image_proxy) if fallback_raw else ""
+            final_url = _pick_quality_url(
+                original_url=orig_url,
+                regular_url=reg_url,
+                small_url=small_url,
+                fallback_url=fallback_url,
+                quality=image_quality,
             )
-            if not raw_url:
+            if not final_url:
                 continue
-            final_url = rewrite_pixiv_proxy(raw_url, self.settings.pixiv_image_proxy)
-            orig_url = rewrite_pixiv_proxy(
-                str(extract_dot_path(item, "urls.original|url") or raw_url),
-                self.settings.pixiv_image_proxy,
-            )
             results.append(
                 SetuArtwork(
                     source="sexnyan",
@@ -230,7 +273,9 @@ class SetuAggregator:
                     r18=_coerce_bool(item.get("r18"), default=(rating_mode == "r18")),
                     tags=_coerce_tags(item.get("tags")),
                     url=final_url,
-                    original_url=orig_url,
+                    original_url=orig_url or final_url,
+                    regular_url=reg_url,
+                    small_url=small_url,
                 )
             )
         return results
@@ -315,6 +360,7 @@ class SetuAggregator:
         custom_blocked_tags: Sequence[str],
         recent_keys: Optional[set[str]] = None,
         api_type_override: Optional[str] = None,
+        image_quality: str = "regular",
     ) -> Tuple[List[SetuArtwork], List[str]]:
         """Fetch artworks across configured sources with cooldown failover, safety & dedup filtering."""
         api_type = (api_type_override or self.settings.setu_api_type).lower()
@@ -358,11 +404,18 @@ class SetuAggregator:
             try:
                 if source_key == "lolicon":
                     batch = await self.fetch_lolicon(
-                        count=ask_num, tags=tags, rating_mode=rating_mode, exclude_ai=exclude_ai
+                        count=ask_num,
+                        tags=tags,
+                        rating_mode=rating_mode,
+                        exclude_ai=exclude_ai,
+                        image_quality=image_quality,
                     )
                 elif source_key == "sexnyan":
                     batch = await self.fetch_sexnyan(
-                        count=ask_num, tags=tags, rating_mode=rating_mode
+                        count=ask_num,
+                        tags=tags,
+                        rating_mode=rating_mode,
+                        image_quality=image_quality,
                     )
                 elif spec is not None:
                     batch = await self.fetch_custom(
@@ -399,15 +452,14 @@ class SetuAggregator:
         self,
         artworks: Sequence[SetuArtwork],
         concurrency: int = 4,
+        image_quality: str = "regular",
     ) -> List[Tuple[SetuArtwork, bytes]]:
-        """Download image payloads concurrently with Pixiv Referer & original_url fallback."""
+        """Download image payloads concurrently with Pixiv Referer & multi-tier URL fallback."""
         sem = asyncio.Semaphore(max(1, concurrency))
 
         async def _fetch_one(art: SetuArtwork) -> Optional[Tuple[SetuArtwork, bytes]]:
             async with sem:
-                candidates = [art.url]
-                if art.original_url and art.original_url != art.url:
-                    candidates.append(art.original_url)
+                candidates = art.candidate_urls(image_quality)
                 for url in candidates:
                     headers = {}
                     host = _extract_host(url)

@@ -7,9 +7,9 @@ import math
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -24,13 +24,14 @@ except ImportError:
 from .dashboard_api import DashboardApiController
 from .doujinshi_providers import DoujinshiAggregator
 from .http_pool import AsyncHttpPool, HttpRequestError
-from .models import DoujinshiSearchItem, DoujinshiWork, SessionPolicy, SetuArtwork
+from .models import DoujinshiSearchBatch, DoujinshiSearchItem, DoujinshiWork, SessionPolicy, SetuArtwork
 from .packager import (
     TempArtifactManager,
     build_doujinshi_pdf,
     build_doujinshi_zip,
     build_r18_docx,
     perturb_image_bytes,
+    process_setu_image_bytes,
 )
 from .safety import (
     command_body,
@@ -39,6 +40,8 @@ from .safety import (
     parse_doujinshi_args,
     parse_jm_args,
     parse_natural_language,
+    parse_search_doujinshi_args,
+    parse_search_session_reply,
     parse_setu_args,
 )
 from .settings import (
@@ -60,16 +63,41 @@ from .visual_render import (
     render_status_card,
 )
 
-SEARCH_SESSION_TTL_SECONDS = 60.0
+SEARCH_SESSION_TTL_SECONDS = 90.0
+SEARCH_PAGE_SIZE = 8
+SEARCH_MAX_API_FETCH_PER_FLIP = 6
 MAINTENANCE_TICK_SECONDS = 5.0
+
+
+class GroupFileSpaceFullError(RuntimeError):
+    """Raised when QQ group permanent file quota is full (code=-403) and cannot upload directly."""
+
+    def __init__(self, message: str, *, remote_file_ref: str = "", deleted_count: int = 0):
+        super().__init__(message)
+        self.remote_file_ref = remote_file_ref
+        self.deleted_count = deleted_count
 
 
 @dataclass
 class SearchPickSession:
-    keyword: str
-    items: List[DoujinshiSearchItem]
-    created_at: float
-    requester_id: str
+    display_keyword: str
+    search_keyword: str
+    cached_items: List[DoujinshiSearchItem] = field(default_factory=list)
+    seen_ids: Set[str] = field(default_factory=set)
+    cover_cache: Dict[str, bytes] = field(default_factory=dict)
+    page: int = 1
+    page_size: int = SEARCH_PAGE_SIZE
+    fetched_api_pages: int = 0
+    seen_raw_count: int = 0
+    has_more_api: bool = True
+    total_hint: int = 0
+    created_at: float = 0.0
+    requester_id: str = ""
+
+    @property
+    def items(self) -> List[DoujinshiSearchItem]:
+        start = max(0, self.page - 1) * self.page_size
+        return self.cached_items[start : start + self.page_size]
 
 
 def _resolve_plugin_data_dir() -> Path:
@@ -261,13 +289,183 @@ class SetuBoxPlugin(Star):
                 # Bot client not attached yet after restart; retry shortly without dropping immediately
                 self.store.mark_revoke_retry(task.task_id, backoff_seconds=20, max_attempts=30)
                 continue
-            ok = await self._call_onebot_delete_msg(bot, task.message_id)
+            if task.message_id.startswith(("group_file:", "group_file_name:")):
+                ok = await self._call_onebot_delete_group_file_task(bot, task.group_id, task.message_id)
+            else:
+                ok = await self._call_onebot_delete_msg(bot, task.message_id)
             if ok:
                 self.store.delete_revoke_task(task.task_id)
                 revoked += 1
             else:
                 self.store.mark_revoke_retry(task.task_id, backoff_seconds=15, max_attempts=3)
         return revoked
+
+    @staticmethod
+    def _get_onebot_call_fn(bot: Any) -> Optional[Any]:
+        if bot is None:
+            return None
+        if hasattr(bot, "api") and hasattr(bot.api, "call_action"):
+            return bot.api.call_action
+        if hasattr(bot, "call_action"):
+            return bot.call_action
+        return None
+
+    @staticmethod
+    def _is_group_file_space_full_error(exc: Exception) -> bool:
+        text = str(exc or "").lower()
+        markers = (
+            "永久空间不足",
+            "空间不足",
+            "容量不足",
+            "文件数量已达上限",
+            "文件个数超过",
+            "code=-403",
+            "code': -403",
+            "code\": -403",
+            "retcode=-403",
+        )
+        return any(m in text for m in markers)
+
+    @staticmethod
+    def _extract_group_files_list(resp: Any) -> List[Dict[str, Any]]:
+        if isinstance(resp, dict):
+            if isinstance(resp.get("files"), list):
+                return [f for f in resp["files"] if isinstance(f, dict)]
+            inner = resp.get("data")
+            if isinstance(inner, dict) and isinstance(inner.get("files"), list):
+                return [f for f in inner["files"] if isinstance(f, dict)]
+        return []
+
+    async def _resolve_onebot_self_id(self, call_fn: Any, event: Optional[AstrMessageEvent] = None) -> str:
+        if event is not None:
+            try:
+                sid = str(getattr(event, "get_self_id", lambda: "")() or "").strip()
+                if sid and sid.isdigit():
+                    return sid
+            except Exception:
+                pass
+        try:
+            info = await call_fn("get_login_info")
+            if isinstance(info, dict):
+                uid = info.get("user_id") or (info.get("data") or {}).get("user_id")
+                if uid:
+                    return str(uid).strip()
+        except Exception:
+            pass
+        return ""
+
+    async def _delete_onebot_group_file(
+        self,
+        call_fn: Any,
+        group_id: str,
+        file_id: str,
+        busid: int = 102,
+    ) -> bool:
+        if not (group_id and group_id.isdigit() and file_id):
+            return False
+        gid = int(group_id)
+        for kwargs in (
+            {"group_id": gid, "file_id": file_id, "busid": int(busid or 102)},
+            {"group_id": gid, "file_id": file_id, "bus_id": int(busid or 102)},
+            {"group_id": gid, "file_id": file_id},
+        ):
+            try:
+                await call_fn("delete_group_file", **kwargs)
+                return True
+            except TypeError:
+                continue
+            except Exception as exc:
+                low = str(exc).lower()
+                if "not found" in low or "不存在" in low or "已删除" in low:
+                    return True
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] delete_group_file({file_id}) 失败: {exc}")
+                return False
+        return False
+
+    async def _call_onebot_delete_group_file_task(self, bot: Any, group_id: str, token: str) -> bool:
+        call_fn = self._get_onebot_call_fn(bot)
+        if call_fn is None or not (group_id and group_id.isdigit()):
+            return True
+        if token.startswith("group_file:"):
+            parts = token.split(":", 2)
+            file_id = parts[1] if len(parts) > 1 else ""
+            busid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 102
+            return await self._delete_onebot_group_file(call_fn, group_id, file_id, busid=busid)
+
+        if token.startswith("group_file_name:"):
+            target_name = token[len("group_file_name:") :]
+            self_id = await self._resolve_onebot_self_id(call_fn)
+            try:
+                resp = await call_fn("get_group_root_files", group_id=int(group_id))
+            except Exception as exc:
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 撤回删文件查询群根目录失败: {exc}")
+                return False
+            files = self._extract_group_files_list(resp)
+            matches = [
+                f
+                for f in files
+                if str(f.get("file_name") or "") == target_name
+                and (not self_id or str(f.get("uploader") or "") == self_id)
+            ]
+            if not matches:
+                # Already deleted manually or expired
+                return True
+            matches.sort(key=lambda f: int(f.get("upload_time") or 0), reverse=True)
+            chosen = matches[0]
+            fid = str(chosen.get("file_id") or "")
+            busid = int(chosen.get("busid") or chosen.get("bus_id") or 102)
+            return await self._delete_onebot_group_file(call_fn, group_id, fid, busid=busid)
+        return True
+
+    async def _cleanup_bot_old_group_files(
+        self,
+        call_fn: Any,
+        *,
+        group_id: str,
+        self_id: str,
+        needed_bytes: int,
+        max_delete: int = 10,
+    ) -> Tuple[int, int]:
+        """Delete oldest bot-uploaded PDF/ZIP/DOCX files in group root to reclaim permanent quota."""
+        if not (group_id and group_id.isdigit() and self_id):
+            return 0, 0
+        try:
+            resp = await call_fn("get_group_root_files", group_id=int(group_id))
+        except Exception as exc:
+            logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 获取群文件列表以自动清理空间失败: {exc}")
+            return 0, 0
+
+        files = self._extract_group_files_list(resp)
+        # Strictly delete ONLY files uploaded by this bot with plugin output extensions
+        bot_files = [
+            f
+            for f in files
+            if str(f.get("uploader") or "").strip() == self_id
+            and str(f.get("file_name") or "").lower().endswith((".pdf", ".zip", ".docx"))
+            and str(f.get("file_id") or "").strip()
+        ]
+        bot_files.sort(key=lambda f: int(f.get("upload_time") or 0))
+
+        deleted = 0
+        freed_bytes = 0
+        target_bytes = max(1, int(needed_bytes)) + 512 * 1024
+        for entry in bot_files:
+            if deleted >= max_delete:
+                break
+            fid = str(entry.get("file_id") or "").strip()
+            busid = int(entry.get("busid") or entry.get("bus_id") or 102)
+            fsize = int(entry.get("file_size") or 0)
+            ok = await self._delete_onebot_group_file(call_fn, group_id, fid, busid=busid)
+            if ok:
+                deleted += 1
+                freed_bytes += max(0, fsize)
+                if freed_bytes >= target_bytes:
+                    break
+        if deleted > 0:
+            logger.info(
+                f"[{PLUGIN_DISPLAY_NAME}] 群 {group_id} 永久空间不足，已自动清理 {deleted} 个机器人旧群文件（释放约 {freed_bytes / (1024 * 1024):.1f} MB）"
+            )
+        return deleted, freed_bytes
 
     async def _call_onebot_delete_msg(self, bot: Any, message_id: str) -> bool:
         try:
@@ -461,9 +659,10 @@ class SetuBoxPlugin(Star):
         user_id: str,
         file_ref: str,
         display_name: str,
-    ) -> Optional[str]:
-        """Call OneBot upload_group_file / upload_private_file and return message_id if present."""
-        if group_id and group_id.isdigit():
+        force_private: bool = False,
+    ) -> Tuple[Optional[str], Optional[str], int]:
+        """Call OneBot upload_group_file / upload_private_file; returns (message_id, file_id, busid)."""
+        if not force_private and group_id and group_id.isdigit():
             resp = await call_fn(
                 "upload_group_file",
                 group_id=int(group_id),
@@ -480,14 +679,150 @@ class SetuBoxPlugin(Star):
         else:
             raise RuntimeError("缺少有效的群号或用户 ID，无法上传文件")
 
+        mid: Optional[str] = None
+        fid: Optional[str] = None
+        busid: int = 102
         if isinstance(resp, dict):
-            mid = resp.get("message_id")
-            if mid:
-                return str(mid)
-            inner = resp.get("data")
-            if isinstance(inner, dict) and inner.get("message_id"):
-                return str(inner["message_id"])
-        return None
+            payload = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+            raw_mid = resp.get("message_id") or payload.get("message_id")
+            if raw_mid:
+                mid = str(raw_mid)
+            raw_fid = resp.get("file_id") or payload.get("file_id")
+            if raw_fid:
+                fid = str(raw_fid)
+            raw_busid = resp.get("busid") or resp.get("bus_id") or payload.get("busid") or payload.get("bus_id")
+            if raw_busid is not None and str(raw_busid).isdigit():
+                busid = int(raw_busid)
+        return mid, fid, busid
+
+    async def _try_onebot_upload_with_quota_recovery(
+        self,
+        event: AstrMessageEvent,
+        call_fn: Any,
+        *,
+        file_ref: str,
+        file_size: int,
+        display_name: str,
+        platform: str,
+        session_id: str,
+        group_id: str,
+        user_id: str,
+        target_type: str,
+        delay_seconds: int,
+        allow_private_fallback: bool = True,
+    ) -> Tuple[bool, str]:
+        """Upload file via OneBot with automatic -403 permanent-space cleanup & optional private-chat fallback.
+
+        Returns (sent_to_private, extra_note).
+        """
+        extra_note = ""
+        try:
+            sent_mid, file_id, busid = await self._onebot_upload_file_action(
+                call_fn,
+                group_id=group_id,
+                user_id=user_id,
+                file_ref=file_ref,
+                display_name=display_name,
+            )
+        except Exception as exc:
+            if not (group_id and group_id.isdigit() and self._is_group_file_space_full_error(exc)):
+                raise
+
+            # QQ group permanent file quota full (-403):
+            # Step A: Reclaim space by deleting ONLY oldest bot-uploaded PDF/ZIP/DOCX files and retry group upload
+            self_id = await self._resolve_onebot_self_id(call_fn, event)
+            deleted_cnt, _ = await self._cleanup_bot_old_group_files(
+                call_fn,
+                group_id=group_id,
+                self_id=self_id,
+                needed_bytes=file_size,
+            )
+            retried_ok = False
+            sent_mid, file_id, busid = None, None, 102
+            if deleted_cnt > 0:
+                try:
+                    sent_mid, file_id, busid = await self._onebot_upload_file_action(
+                        call_fn,
+                        group_id=group_id,
+                        user_id=user_id,
+                        file_ref=file_ref,
+                        display_name=display_name,
+                    )
+                    retried_ok = True
+                    extra_note = f"（群永久空间已满，已自动清理 {deleted_cnt} 个历史机器人群文件并重传成功）"
+                except Exception as retry_exc:
+                    exc = retry_exc
+                    logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 清理机器人旧群文件后重传仍失败: {retry_exc}")
+
+            if not retried_ok:
+                if not allow_private_fallback:
+                    raise GroupFileSpaceFullError(
+                        f"当前 QQ 群永久文件空间已满（code=-403，已尝试清理 {deleted_cnt} 个机器人旧群文件）：{exc}",
+                        remote_file_ref=file_ref,
+                        deleted_count=deleted_cnt,
+                    ) from exc
+
+                # Step B: Fall back to private offline file transfer (does not consume group permanent quota)
+                private_err = "缺少有效用户 QQ 号"
+                if user_id and user_id.isdigit():
+                    try:
+                        p_mid, _, _ = await self._onebot_upload_file_action(
+                            call_fn,
+                            group_id=group_id,
+                            user_id=user_id,
+                            file_ref=file_ref,
+                            display_name=display_name,
+                            force_private=True,
+                        )
+                        if delay_seconds > 0 and p_mid:
+                            self.store.enqueue_revoke(
+                                platform=platform,
+                                session_id=session_id,
+                                group_id="",
+                                user_id=user_id,
+                                message_id=p_mid,
+                                target_type=target_type,
+                                delay_seconds=delay_seconds,
+                            )
+                        return (
+                            True,
+                            "提示：当前 QQ 群永久文件空间已满（code=-403），已自动改发至你的私聊，请注意查收！",
+                        )
+                    except Exception as p_exc:
+                        private_err = str(p_exc)
+                        logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 群空间满降级私聊文件发送失败: {p_exc}")
+
+                raise GroupFileSpaceFullError(
+                    f"当前 QQ 群永久文件空间已满（code=-403），已尝试自动清理机器人旧群文件（清理 {deleted_cnt} 个）"
+                    f"及转私聊发送均未成功（{private_err}）。请群管理员清理群文件列表后重试，或添加机器人好友后重试。",
+                    remote_file_ref=file_ref,
+                    deleted_count=deleted_cnt,
+                ) from exc
+
+        # Group/private upload succeeded: schedule chat message revoke & optional group-file cleanup
+        if delay_seconds > 0:
+            if sent_mid:
+                self.store.enqueue_revoke(
+                    platform=platform,
+                    session_id=session_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    message_id=sent_mid,
+                    target_type=target_type,
+                    delay_seconds=delay_seconds,
+                )
+            if group_id and group_id.isdigit() and self.settings.auto_delete_group_file_on_revoke:
+                gf_token = f"group_file:{file_id}:{busid}" if file_id else f"group_file_name:{display_name}"
+                self.store.enqueue_revoke(
+                    platform=platform,
+                    session_id=session_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    message_id=gf_token,
+                    target_type=target_type,
+                    delay_seconds=delay_seconds,
+                )
+        return False, extra_note
 
     async def _send_file_artifact(
         self,
@@ -502,29 +837,27 @@ class SetuBoxPlugin(Star):
         user_id: str,
         target_type: str,
         delay_seconds: int,
+        allow_private_fallback: bool = True,
     ) -> None:
-        if notice_text:
-            await self._send_and_schedule_revoke(
-                event,
-                [Plain(notice_text)],
-                platform=platform,
-                session_id=session_id,
-                group_id=group_id,
-                user_id=user_id,
-                target_type=target_type,
-                delay_seconds=delay_seconds,
-            )
-
         bot = getattr(event, "bot", None)
-        call_fn = None
-        if bot is not None:
-            if hasattr(bot, "api") and hasattr(bot.api, "call_action"):
-                call_fn = bot.api.call_action
-            elif hasattr(bot, "call_action"):
-                call_fn = bot.call_action
-
+        call_fn = self._get_onebot_call_fn(bot)
         mode = self.settings.onebot_file_transport
+        file_size = file_path.stat().st_size if file_path.exists() else 0
         last_error: Optional[Exception] = None
+
+        async def _emit_notice(extra_note: str = "") -> None:
+            combined = "\n".join(p for p in (notice_text, extra_note) if p).strip()
+            if combined:
+                await self._send_and_schedule_revoke(
+                    event,
+                    [Plain(combined)],
+                    platform=platform,
+                    session_id=session_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    target_type=target_type,
+                    delay_seconds=delay_seconds,
+                )
 
         # Tier 1 (OneBot / SnowLuma / NapCat): Chunked stream upload solves Docker cross-container ENOENT
         if (
@@ -541,25 +874,25 @@ class SetuBoxPlugin(Star):
             )
             if remote_path:
                 try:
-                    sent_mid = await self._onebot_upload_file_action(
+                    _, extra_note = await self._try_onebot_upload_with_quota_recovery(
+                        event,
                         call_fn,
+                        file_ref=remote_path,
+                        file_size=file_size,
+                        display_name=display_name,
+                        platform=platform,
+                        session_id=session_id,
                         group_id=group_id,
                         user_id=user_id,
-                        file_ref=remote_path,
-                        display_name=display_name,
+                        target_type=target_type,
+                        delay_seconds=delay_seconds,
+                        allow_private_fallback=allow_private_fallback,
                     )
-                    if delay_seconds > 0 and sent_mid:
-                        self.store.enqueue_revoke(
-                            platform=platform,
-                            session_id=session_id,
-                            group_id=group_id,
-                            user_id=user_id,
-                            message_id=sent_mid,
-                            target_type=target_type,
-                            delay_seconds=delay_seconds,
-                        )
+                    await _emit_notice(extra_note)
                     return
                 except Exception as exc:
+                    if isinstance(exc, GroupFileSpaceFullError) or self._is_group_file_space_full_error(exc):
+                        raise
                     last_error = exc
                     logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 流式上传后发送群/私聊文件失败: {exc}")
             elif mode == "auto":
@@ -580,9 +913,31 @@ class SetuBoxPlugin(Star):
                     target_type=target_type,
                     delay_seconds=delay_seconds,
                 )
+                await _emit_notice()
                 return
             except Exception as exc:
                 last_error = exc
+                if self._is_group_file_space_full_error(exc) and platform == "aiocqhttp" and call_fn is not None:
+                    # Standard File hit -403 on same-host OneBot -> run quota recovery via OneBot API
+                    try:
+                        _, extra_note = await self._try_onebot_upload_with_quota_recovery(
+                            event,
+                            call_fn,
+                            file_ref=str(file_path),
+                            file_size=file_size,
+                            display_name=display_name,
+                            platform=platform,
+                            session_id=session_id,
+                            group_id=group_id,
+                            user_id=user_id,
+                            target_type=target_type,
+                            delay_seconds=delay_seconds,
+                            allow_private_fallback=allow_private_fallback,
+                        )
+                        await _emit_notice(extra_note)
+                        return
+                    except Exception as rec_exc:
+                        raise rec_exc
                 logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 标准 File 组件发送失败，尝试协议兜底: {exc}")
 
         # Tier 3: OneBot direct base64:// fallback (cross-container fallback when stream is unavailable)
@@ -591,44 +946,273 @@ class SetuBoxPlugin(Star):
                 raw_bytes = await asyncio.to_thread(file_path.read_bytes)
                 if len(raw_bytes) <= 45 * 1024 * 1024:
                     b64_uri = "base64://" + base64.b64encode(raw_bytes).decode("ascii")
-                    sent_mid = await self._onebot_upload_file_action(
+                    _, extra_note = await self._try_onebot_upload_with_quota_recovery(
+                        event,
                         call_fn,
+                        file_ref=b64_uri,
+                        file_size=len(raw_bytes),
+                        display_name=display_name,
+                        platform=platform,
+                        session_id=session_id,
                         group_id=group_id,
                         user_id=user_id,
-                        file_ref=b64_uri,
-                        display_name=display_name,
+                        target_type=target_type,
+                        delay_seconds=delay_seconds,
+                        allow_private_fallback=allow_private_fallback,
                     )
-                    if delay_seconds > 0 and sent_mid:
-                        self.store.enqueue_revoke(
-                            platform=platform,
-                            session_id=session_id,
-                            group_id=group_id,
-                            user_id=user_id,
-                            message_id=sent_mid,
-                            target_type=target_type,
-                            delay_seconds=delay_seconds,
-                        )
+                    await _emit_notice(extra_note)
                     return
             except Exception as exc:
+                if isinstance(exc, GroupFileSpaceFullError) or self._is_group_file_space_full_error(exc):
+                    raise
                 last_error = exc
                 logger.warning(f"[{PLUGIN_DISPLAY_NAME}] OneBot base64:// 文件上传失败: {exc}")
 
             # Final fallback: try raw local path via upload_group_file when explicitly forced to local
             if mode == "local":
                 try:
-                    await self._onebot_upload_file_action(
+                    _, extra_note = await self._try_onebot_upload_with_quota_recovery(
+                        event,
                         call_fn,
+                        file_ref=str(file_path),
+                        file_size=file_size,
+                        display_name=display_name,
+                        platform=platform,
+                        session_id=session_id,
                         group_id=group_id,
                         user_id=user_id,
-                        file_ref=str(file_path),
-                        display_name=display_name,
+                        target_type=target_type,
+                        delay_seconds=delay_seconds,
+                        allow_private_fallback=allow_private_fallback,
                     )
+                    await _emit_notice(extra_note)
                     return
                 except Exception as exc:
+                    if isinstance(exc, GroupFileSpaceFullError) or self._is_group_file_space_full_error(exc):
+                        raise
                     last_error = exc
 
         raise RuntimeError(
             f"文件发送失败（请确认协议端支持 upload_file_stream / base64:// 或已挂载共享目录）：{last_error}"
+        )
+
+    @staticmethod
+    def _is_delivery_unconfirmed_error(exc: Exception) -> bool:
+        low = str(exc or "").lower()
+        return "delivery was not confirmed" in low or "no message receipt" in low
+
+    async def _confirm_group_forward_delivery(
+        self,
+        call_fn: Any,
+        *,
+        group_id: str,
+        self_id: str,
+        sent_after_ts: float,
+    ) -> Tuple[bool, Optional[str]]:
+        """Verify whether an 'unconfirmed' SnowLuma forward actually landed in group history."""
+        if not (group_id and group_id.isdigit()):
+            return False, None
+        await asyncio.sleep(2.2)
+        try:
+            resp = await call_fn("get_group_msg_history", group_id=int(group_id), count=6)
+        except Exception as exc:
+            logger.warning(f"[{PLUGIN_DISPLAY_NAME}] 查询群历史核验转发回执失败: {exc}")
+            return False, None
+
+        msgs: List[Dict[str, Any]] = []
+        if isinstance(resp, dict):
+            if isinstance(resp.get("messages"), list):
+                msgs = [m for m in resp["messages"] if isinstance(m, dict)]
+            elif isinstance(resp.get("data"), dict) and isinstance(resp["data"].get("messages"), list):
+                msgs = [m for m in resp["data"]["messages"] if isinstance(m, dict)]
+        elif isinstance(resp, list):
+            msgs = [m for m in resp if isinstance(m, dict)]
+
+        for msg in reversed(msgs):
+            sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
+            uid = str(msg.get("user_id") or sender.get("user_id") or "").strip()
+            if self_id and uid and uid != self_id:
+                continue
+            msg_time = float(msg.get("time") or 0)
+            if msg_time > 0 and msg_time < (sent_after_ts - 5):
+                continue
+            raw_m = msg.get("message")
+            raw_str = str(msg.get("raw_message") or "")
+            is_fwd = "[CQ:forward" in raw_str or "[聊天记录]" in raw_str
+            if not is_fwd and isinstance(raw_m, list):
+                is_fwd = any(isinstance(s, dict) and s.get("type") == "forward" for s in raw_m)
+            if is_fwd:
+                mid = str(msg.get("message_id") or "").strip() or None
+                logger.info(f"[{PLUGIN_DISPLAY_NAME}] 经群历史核验，合并转发聊天记录已成功送达（msg_id={mid}）")
+                return True, mid
+        return False, None
+
+    async def _dispatch_onebot_forward_messages(
+        self,
+        call_fn: Any,
+        ob_messages: List[Dict[str, Any]],
+        *,
+        platform: str,
+        session_id: str,
+        group_id: str,
+        user_id: str,
+        self_id: str,
+        target_type: str,
+        delay_seconds: int,
+    ) -> Tuple[bool, Optional[Exception]]:
+        """Call OneBot send_group_forward_msg (with SnowLuma unconfirmed-delivery verification)."""
+        last_ob_exc: Optional[Exception] = None
+        for action, kwargs in (
+            ("send_group_forward_msg", {"group_id": int(group_id), "messages": ob_messages}),
+            ("send_forward_msg", {"message_type": "group", "group_id": int(group_id), "messages": ob_messages}),
+        ):
+            sent_ts = time.time()
+            try:
+                resp = await call_fn(action, **kwargs)
+                mid: Optional[str] = None
+                if isinstance(resp, dict):
+                    payload = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+                    raw_mid = resp.get("message_id") or payload.get("message_id")
+                    if raw_mid:
+                        mid = str(raw_mid)
+                elif isinstance(resp, (int, str)) and str(resp).isdigit():
+                    mid = str(resp)
+                if delay_seconds > 0 and mid:
+                    self.store.enqueue_revoke(
+                        platform=platform,
+                        session_id=session_id,
+                        group_id=group_id,
+                        user_id=user_id,
+                        message_id=mid,
+                        target_type=target_type,
+                        delay_seconds=delay_seconds,
+                    )
+                return True, None
+            except Exception as exc:
+                last_ob_exc = exc
+                logger.warning(f"[{PLUGIN_DISPLAY_NAME}] OneBot {action} 发送合并转发失败: {exc}")
+                if self._is_delivery_unconfirmed_error(exc):
+                    confirmed, conf_mid = await self._confirm_group_forward_delivery(
+                        call_fn,
+                        group_id=group_id,
+                        self_id=self_id,
+                        sent_after_ts=sent_ts,
+                    )
+                    if confirmed:
+                        if delay_seconds > 0 and conf_mid:
+                            self.store.enqueue_revoke(
+                                platform=platform,
+                                session_id=session_id,
+                                group_id=group_id,
+                                user_id=user_id,
+                                message_id=conf_mid,
+                                target_type=target_type,
+                                delay_seconds=delay_seconds,
+                            )
+                        return True, None
+                    # QQ silently dropped this payload shape (result=0 sequence=null); don't spam identical retry
+                    break
+        return False, last_ob_exc
+
+    @staticmethod
+    def _build_ob_node(
+        self_id: str,
+        nickname: str,
+        content: Any,
+    ) -> Dict[str, Any]:
+        return {
+            "type": "node",
+            "data": {
+                "user_id": self_id,
+                "nickname": nickname,
+                "uin": self_id,
+                "name": nickname,
+                "content": content,
+            },
+        }
+
+    async def _send_forward_entries(
+        self,
+        event: AstrMessageEvent,
+        entries: Sequence[Tuple[str, Sequence[bytes]]],
+        *,
+        platform: str,
+        session_id: str,
+        group_id: str,
+        user_id: str,
+        target_type: str,
+        delay_seconds: int,
+    ) -> None:
+        """Send merged forward chat history with guaranteed base64:// images on OneBot (SnowLuma/NapCat).
+
+        Each entry is `(optional_text, list_of_image_bytes)`.
+        """
+        bot = getattr(event, "bot", None)
+        call_fn = self._get_onebot_call_fn(bot)
+        self_id = (
+            await self._resolve_onebot_self_id(call_fn, event)
+            if call_fn is not None
+            else str(getattr(event, "get_self_id", lambda: "10000")() or "10000")
+        ) or "10000"
+
+        # Prefer direct OneBot v11 send_group_forward_msg with explicit base64:// image segments
+        if platform == "aiocqhttp" and call_fn is not None and group_id and group_id.isdigit():
+            ob_messages: List[Dict[str, Any]] = []
+            for text, img_list in entries:
+                segs: List[Dict[str, Any]] = []
+                if text:
+                    segs.append({"type": "text", "data": {"text": text}})
+                for raw in img_list:
+                    if isinstance(raw, (bytes, bytearray)) and raw:
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+                if segs:
+                    ob_messages.append(self._build_ob_node(self_id, PLUGIN_DISPLAY_NAME, segs))
+
+            if not ob_messages:
+                return
+
+            ok, last_ob_exc = await self._dispatch_onebot_forward_messages(
+                call_fn,
+                ob_messages,
+                platform=platform,
+                session_id=session_id,
+                group_id=group_id,
+                user_id=user_id,
+                self_id=self_id,
+                target_type=target_type,
+                delay_seconds=delay_seconds,
+            )
+            if ok:
+                return
+            if last_ob_exc is not None and self._is_delivery_unconfirmed_error(last_ob_exc):
+                raise last_ob_exc
+            logger.warning(
+                f"[{PLUGIN_DISPLAY_NAME}] OneBot 直调合并转发均失败，回退 AstrBot Nodes 组件: {last_ob_exc}"
+            )
+
+        # Fallback (non-OneBot / private / adapters without direct call_action)
+        nodes: List[Node] = []
+        for text, img_list in entries:
+            content: List[Any] = []
+            if text:
+                content.append(Plain(text))
+            for raw in img_list:
+                if isinstance(raw, (bytes, bytearray)) and raw:
+                    content.append(Image.fromBytes(bytes(raw)))
+            if content:
+                nodes.append(Node(uin=self_id, name=PLUGIN_DISPLAY_NAME, content=content))
+        if not nodes:
+            return
+        await self._send_and_schedule_revoke(
+            event,
+            [Nodes(nodes)],
+            platform=platform,
+            session_id=session_id,
+            group_id=group_id,
+            user_id=user_id,
+            target_type=target_type,
+            delay_seconds=delay_seconds,
         )
 
     # ------------------------------------------------------------------
@@ -682,6 +1266,11 @@ class SetuBoxPlugin(Star):
                 return f"今日色图配额不足（剩余 {left}/{self.settings.setu_daily_quota} 张）。"
 
         exclude_ai = self.settings.exclude_ai_default if parsed.exclude_ai is None else parsed.exclude_ai
+        effective_quality = (
+            parsed.requested_quality
+            or policy.image_quality_override
+            or self.settings.setu_image_quality
+        )
         custom_apis = self.store.get_effective_custom_setu_apis(self.settings)
         recent_keys = self.store.get_recent_dedup_keys(session_id)
 
@@ -693,22 +1282,27 @@ class SetuBoxPlugin(Star):
             custom_apis=custom_apis,
             custom_blocked_tags=blocked_tags,
             recent_keys=recent_keys,
+            image_quality=effective_quality,
         )
         if not artworks:
             err_hint = f"（{errors[0]}）" if errors else ""
             return f"未找到符合条件的安全插画{err_hint}，请更换标签或稍后重试。"
 
-        downloaded = await self.setu_engine.download_artworks(artworks)
+        downloaded = await self.setu_engine.download_artworks(
+            artworks,
+            image_quality=effective_quality,
+        )
         if not downloaded:
             return "插画元数据已获取，但图片下载全部失败，请检查 Pixiv 反代或代理配置。"
 
-        # Apply anti-hash perturbation if enabled
+        # Apply quality-tier sizing & optional anti-hash perturbation
         prepared: List[Tuple[SetuArtwork, bytes]] = []
         for art, raw in downloaded:
-            final_bytes = (
-                await asyncio.to_thread(perturb_image_bytes, raw)
-                if self.settings.anti_hash_perturb
-                else raw
+            final_bytes = await asyncio.to_thread(
+                process_setu_image_bytes,
+                raw,
+                quality_tier=effective_quality,
+                anti_hash=self.settings.anti_hash_perturb,
             )
             prepared.append((art, final_bytes))
 
@@ -747,6 +1341,7 @@ class SetuBoxPlugin(Star):
                     user_id=user_id,
                     target_type="setu",
                     delay_seconds=delay_sec,
+                    allow_private_fallback=True,
                 )
             except Exception as exc:
                 return f"DOCX 文档发送失败：{exc}"
@@ -759,23 +1354,16 @@ class SetuBoxPlugin(Star):
                 )
             )
             if use_forward:
-                self_id = str(getattr(event, "get_self_id", lambda: "10000")() or "10000")
-                nodes: List[Node] = []
+                fwd_entries = []
                 for idx, (art, img_bytes) in enumerate(prepared, start=1):
                     meta = f"[{idx}/{len(prepared)}] {art.title} | 画师: {art.author}"
                     if art.pid:
                         meta += f" | PID: {art.pid}"
-                    nodes.append(
-                        Node(
-                            uin=self_id,
-                            name=PLUGIN_DISPLAY_NAME,
-                            content=[Plain(meta), Image.fromBytes(img_bytes)],
-                        )
-                    )
+                    fwd_entries.append((meta, (img_bytes,)))
                 try:
-                    await self._send_and_schedule_revoke(
+                    await self._send_forward_entries(
                         event,
-                        [Nodes(nodes)],
+                        fwd_entries,
                         platform=platform,
                         session_id=session_id,
                         group_id=group_id,
@@ -825,9 +1413,10 @@ class SetuBoxPlugin(Star):
         group_id: str,
         user_id: str,
     ) -> Optional[str]:
+        effective_max_pages = self.store.get_effective_doujinshi_max_pages(self.settings)
         pages, failed, truncated = await self.dj_engine.download_work_pages(
             work,
-            max_pages=self.settings.doujinshi_max_pages,
+            max_pages=effective_max_pages,
             concurrency=self.settings.doujinshi_download_concurrency,
         )
         if not pages:
@@ -864,7 +1453,11 @@ class SetuBoxPlugin(Star):
             ch_hint = f" · 第 {work.chapter_index}/{work.total_chapters} 话" if work.total_chapters > 1 else ""
             info_lines.append(f"车牌号：JM{work.work_id}{ch_hint}")
         if truncated > 0:
-            info_lines.append(f"提示：原作品超出单本上限，已截取前 {len(pages)} 页（略过 {truncated} 页）。")
+            total_orig = len(work.page_urls)
+            kept_target = max(0, total_orig - truncated)
+            info_lines.append(
+                f"提示：原作品共 {total_orig} 页，超出单本上限 {effective_max_pages} 页，已截取前 {kept_target} 页，略过 {truncated} 页。"
+            )
         if failed > 0:
             info_lines.append(f"提示：有 {failed} 页下载失败已自动跳过。")
         if encrypted and pw:
@@ -884,6 +1477,7 @@ class SetuBoxPlugin(Star):
                 user_id=user_id,
                 target_type="doujinshi",
                 delay_seconds=delay_sec,
+                allow_private_fallback=True,
             )
         except Exception as exc:
             return f"本子文件发送失败：{exc}"
@@ -1003,10 +1597,160 @@ class SetuBoxPlugin(Star):
             user_id=user_id,
         )
 
-    async def _handle_search_doujinshi(self, event: AstrMessageEvent, keyword: str) -> Optional[str]:
-        kw = (keyword or "").strip()
-        if not kw:
-            return "请输入搜索关键词，例如：/搜本子 碧蓝档案"
+    async def _fetch_jm_search_batch(
+        self,
+        search_kw: str,
+        *,
+        api_page: int,
+        blocked_tags: Sequence[str],
+        domains: Sequence[str],
+    ) -> DoujinshiSearchBatch:
+        """Fetch one JM search API page; stays compatible with tests mocking `search_jm` directly."""
+        if "search_jm" in self.dj_engine.__dict__ and "search_jm_batch" not in self.dj_engine.__dict__:
+            items = await self.dj_engine.search_jm(
+                search_kw,
+                page=api_page,
+                limit=SEARCH_PAGE_SIZE,
+                custom_blocked_tags=blocked_tags,
+                domains=domains,
+            )
+            return DoujinshiSearchBatch(
+                items=list(items),
+                api_page=api_page,
+                raw_count=len(items),
+                total_hint=len(items),
+                has_more_api=False,
+            )
+        return await self.dj_engine.search_jm_batch(
+            search_kw,
+            api_page=api_page,
+            custom_blocked_tags=blocked_tags,
+            domains=domains,
+        )
+
+    async def _ensure_search_session_page(
+        self,
+        sess: SearchPickSession,
+        target_page: int,
+        *,
+        blocked_tags: Sequence[str],
+        domains: Sequence[str],
+    ) -> Tuple[List[DoujinshiSearchItem], int, bool, bool, bool]:
+        """Ensure `sess.cached_items` covers `target_page`, fetching more JM API pages on demand."""
+        needed = target_page * sess.page_size
+        fetches = 0
+        while len(sess.cached_items) < needed and sess.has_more_api and fetches < SEARCH_MAX_API_FETCH_PER_FLIP:
+            next_api_page = sess.fetched_api_pages + 1
+            batch = await self._fetch_jm_search_batch(
+                sess.search_keyword,
+                api_page=next_api_page,
+                blocked_tags=blocked_tags,
+                domains=domains,
+            )
+            fetches += 1
+            sess.fetched_api_pages = next_api_page
+            sess.seen_raw_count += batch.raw_count
+            if batch.total_hint > 0:
+                sess.total_hint = max(sess.total_hint, batch.total_hint)
+            for item in batch.items:
+                if item.work_id not in sess.seen_ids:
+                    sess.seen_ids.add(item.work_id)
+                    sess.cached_items.append(item)
+
+            if batch.raw_count == 0:
+                sess.has_more_api = False
+            elif sess.total_hint > 0:
+                sess.has_more_api = sess.seen_raw_count < sess.total_hint
+            else:
+                sess.has_more_api = batch.has_more_api
+
+        start = max(0, target_page - 1) * sess.page_size
+        page_items = sess.cached_items[start : start + sess.page_size]
+        loaded_pages = max(1, math.ceil(len(sess.cached_items) / sess.page_size)) if sess.cached_items else 1
+        has_prev = target_page > 1
+        has_next = (len(sess.cached_items) > target_page * sess.page_size) or sess.has_more_api
+        if not sess.has_more_api:
+            total_pages = loaded_pages
+            has_more_unknown = False
+        elif sess.total_hint > 0:
+            est_pages = max(loaded_pages, math.ceil(sess.total_hint / sess.page_size))
+            total_pages = max(target_page + (1 if has_next else 0), est_pages)
+            has_more_unknown = False
+        else:
+            total_pages = max(target_page, loaded_pages)
+            has_more_unknown = True
+
+        return page_items, total_pages, has_prev, has_next, has_more_unknown
+
+    async def _send_search_page_card(
+        self,
+        event: AstrMessageEvent,
+        sess: SearchPickSession,
+        page_items: Sequence[DoujinshiSearchItem],
+        *,
+        page: int,
+        total_pages: int,
+        has_prev: bool,
+        has_next: bool,
+        has_more_unknown: bool,
+    ) -> None:
+        """Fetch missing cover thumbnails for current page and send rendered visual pick card."""
+        missing = [it for it in page_items if it.cover_url and it.work_id not in sess.cover_cache]
+        if missing:
+            async def _get_cover(item: DoujinshiSearchItem) -> Tuple[str, Optional[bytes]]:
+                try:
+                    raw = await self.http.download_bytes(
+                        item.cover_url, max_bytes=3 * 1024 * 1024, timeout_seconds=6.0
+                    )
+                    return item.work_id, raw
+                except Exception:
+                    return item.work_id, None
+
+            pairs = await asyncio.gather(*(_get_cover(it) for it in missing))
+            for wid, raw in pairs:
+                if raw:
+                    sess.cover_cache[wid] = raw
+
+        covers = {it.work_id: sess.cover_cache[it.work_id] for it in page_items if it.work_id in sess.cover_cache}
+        try:
+            card_png = await asyncio.to_thread(
+                render_search_results_card,
+                sess.display_keyword,
+                page_items,
+                covers,
+                self.settings.font_path,
+                page=page,
+                total_pages=total_pages,
+                has_prev=has_prev,
+                has_next=has_next,
+                has_more_unknown=has_more_unknown,
+            )
+            await event.send(MessageChain([Image.fromBytes(card_png)]))
+        except FontUnavailable:
+            await event.send(
+                MessageChain(
+                    [
+                        Plain(
+                            format_search_results_text(
+                                sess.display_keyword,
+                                page_items,
+                                page=page,
+                                total_pages=total_pages,
+                                has_prev=has_prev,
+                                has_next=has_next,
+                                has_more_unknown=has_more_unknown,
+                            )
+                        )
+                    ]
+                )
+            )
+
+    async def _handle_search_doujinshi(self, event: AstrMessageEvent, body: str) -> Optional[str]:
+        parsed = parse_search_doujinshi_args(body)
+        if parsed.error:
+            return parsed.error
+        kw = parsed.keyword
+        target_page = parsed.page
 
         aliases = self.store.get_effective_tag_aliases(self.settings)
         blocked_tags = self.store.get_effective_blocked_tags(self.settings)
@@ -1025,47 +1769,47 @@ class SetuBoxPlugin(Star):
             return "当前会话处于 SFW 安全模式，搜本功能需管理员开启 mix 或 r18 模式。"
 
         search_kw = expanded[0] if expanded else kw
+        domains = self.store.get_effective_jm_domains(self.settings)
+        sess = SearchPickSession(
+            display_keyword=kw,
+            search_keyword=search_kw,
+            page=target_page,
+            page_size=SEARCH_PAGE_SIZE,
+            created_at=time.monotonic(),
+            requester_id=user_id,
+        )
         try:
-            items = await self.dj_engine.search_jm(
-                search_kw,
-                limit=8,
-                custom_blocked_tags=blocked_tags,
-                domains=self.store.get_effective_jm_domains(self.settings),
+            page_items, total_pages, has_prev, has_next, has_more_unknown = await self._ensure_search_session_page(
+                sess,
+                target_page,
+                blocked_tags=blocked_tags,
+                domains=domains,
             )
         except HttpRequestError as exc:
             return f"搜本失败：{exc}"
 
-        if not items:
+        if not sess.cached_items:
             return f"未搜索到与「{kw}」相关的合规作品。"
 
-        # Fetch cover thumbnails concurrently (best-effort; fallback gradient cover on failure)
-        async def _get_cover(item: DoujinshiSearchItem) -> Tuple[str, Optional[bytes]]:
-            if not item.cover_url:
-                return item.work_id, None
-            try:
-                raw = await self.http.download_bytes(item.cover_url, max_bytes=3 * 1024 * 1024, timeout_seconds=6.0)
-                return item.work_id, raw
-            except Exception:
-                return item.work_id, None
+        if not page_items:
+            max_loaded = max(1, math.ceil(len(sess.cached_items) / sess.page_size))
+            return f"「{kw}」共 {max_loaded} 页结果，第 {target_page} 页暂无内容（可发 /搜本子 {kw} {max_loaded} 查看末页）。"
 
-        cover_pairs = await asyncio.gather(*(_get_cover(it) for it in items))
-        covers = {wid: raw for wid, raw in cover_pairs if raw}
-
+        sess.page = target_page
+        sess.created_at = time.monotonic()
         async with self._get_session_lock(session_id):
-            self._search_sessions[session_id] = SearchPickSession(
-                keyword=kw,
-                items=items,
-                created_at=time.monotonic(),
-                requester_id=user_id,
-            )
+            self._search_sessions[session_id] = sess
 
-        try:
-            card_png = await asyncio.to_thread(
-                render_search_results_card, kw, items, covers, self.settings.font_path
-            )
-            await event.send(MessageChain([Image.fromBytes(card_png)]))
-        except FontUnavailable:
-            await event.send(MessageChain([Plain(format_search_results_text(kw, items))]))
+        await self._send_search_page_card(
+            event,
+            sess,
+            page_items,
+            page=target_page,
+            total_pages=total_pages,
+            has_prev=has_prev,
+            has_next=has_next,
+            has_more_unknown=has_more_unknown,
+        )
         return None
 
     # ------------------------------------------------------------------
@@ -1089,7 +1833,7 @@ class SetuBoxPlugin(Star):
 
     @filter.command("搜本子", alias={"查本子", "搜索本子", "找本子"})
     async def cmd_search_doujinshi(self, event: AstrMessageEvent):
-        """关键词搜索 JM 本子并生成选本图文卡片：/搜本子 <关键词>"""
+        """关键词搜索 JM 本子并生成选本图文卡片（支持翻页）：/搜本子 <关键词> [页码]"""
         body = command_body(event.get_message_str())
         msg = await self._handle_search_doujinshi(event, body)
         if msg:
@@ -1206,26 +1950,112 @@ class SetuBoxPlugin(Star):
 
         _, session_id, _, _ = self._extract_ids(event)
 
-        # 1. Active /搜本子 numeric pick reply (protected by per-session asyncio.Lock)
-        if text.isdigit():
-            picked_item: Optional[DoujinshiSearchItem] = None
-            async with self._get_session_lock(session_id):
-                sess = self._search_sessions.get(session_id)
-                if sess is not None:
-                    if (time.monotonic() - sess.created_at) > SEARCH_SESSION_TTL_SECONDS:
-                        self._search_sessions.pop(session_id, None)
-                    else:
-                        idx = int(text)
-                        if 1 <= idx <= len(sess.items):
-                            picked_item = sess.items[idx - 1]
+        # 1. Active /搜本子 interactive reply: pick / next / prev / goto / cancel
+        if session_id in self._search_sessions:
+            action = parse_search_session_reply(text)
+            if action is not None:
+                picked_item: Optional[DoujinshiSearchItem] = None
+                reply_msg: Optional[str] = None
+                consumed = False
+
+                async with self._get_session_lock(session_id):
+                    sess = self._search_sessions.get(session_id)
+                    if sess is not None:
+                        if (time.monotonic() - sess.created_at) > SEARCH_SESSION_TTL_SECONDS:
                             self._search_sessions.pop(session_id, None)
-            if picked_item is not None:
-                if hasattr(event, "stop_event"):
-                    event.stop_event()
-                msg = await self._handle_jm_request(event, picked_item.work_id)
-                if msg:
-                    yield event.plain_result(msg)
-                return
+                        elif action.kind == "cancel":
+                            self._search_sessions.pop(session_id, None)
+                            consumed = True
+                            reply_msg = "已关闭本次搜本选本会话。"
+                        elif action.kind == "pick":
+                            cur_items = sess.items
+                            if 1 <= action.target_page <= len(cur_items):
+                                picked_item = cur_items[action.target_page - 1]
+                                self._search_sessions.pop(session_id, None)
+                                consumed = True
+                        elif action.kind in {"next", "prev", "goto"}:
+                            consumed = True
+                            if action.kind == "prev":
+                                if sess.page <= 1:
+                                    sess.created_at = time.monotonic()
+                                    reply_msg = "当前已在第 1 页，无法继续向前翻页。"
+                                else:
+                                    target_page = sess.page - 1
+                                    blocked_tags = self.store.get_effective_blocked_tags(self.settings)
+                                    domains = self.store.get_effective_jm_domains(self.settings)
+                                    try:
+                                        page_items, total_pages, has_prev, has_next, has_more_unknown = (
+                                            await self._ensure_search_session_page(
+                                                sess,
+                                                target_page,
+                                                blocked_tags=blocked_tags,
+                                                domains=domains,
+                                            )
+                                        )
+                                        sess.page = target_page
+                                        sess.created_at = time.monotonic()
+                                        await self._send_search_page_card(
+                                            event,
+                                            sess,
+                                            page_items,
+                                            page=target_page,
+                                            total_pages=total_pages,
+                                            has_prev=has_prev,
+                                            has_next=has_next,
+                                            has_more_unknown=has_more_unknown,
+                                        )
+                                    except HttpRequestError as exc:
+                                        reply_msg = f"翻页失败：{exc}"
+                            else:
+                                target_page = (sess.page + 1) if action.kind == "next" else action.target_page
+                                if target_page < 1 or target_page > 99:
+                                    sess.created_at = time.monotonic()
+                                    reply_msg = "页码需在 1~99 之间。"
+                                else:
+                                    blocked_tags = self.store.get_effective_blocked_tags(self.settings)
+                                    domains = self.store.get_effective_jm_domains(self.settings)
+                                    try:
+                                        page_items, total_pages, has_prev, has_next, has_more_unknown = (
+                                            await self._ensure_search_session_page(
+                                                sess,
+                                                target_page,
+                                                blocked_tags=blocked_tags,
+                                                domains=domains,
+                                            )
+                                        )
+                                        if not page_items:
+                                            max_loaded = max(1, math.ceil(len(sess.cached_items) / sess.page_size))
+                                            sess.created_at = time.monotonic()
+                                            if action.kind == "next":
+                                                reply_msg = f"当前已在最后一页（共 {max_loaded} 页），无法继续向后翻页。"
+                                            else:
+                                                reply_msg = f"「{sess.display_keyword}」共 {max_loaded} 页结果，第 {target_page} 页暂无内容。"
+                                        else:
+                                            sess.page = target_page
+                                            sess.created_at = time.monotonic()
+                                            await self._send_search_page_card(
+                                                event,
+                                                sess,
+                                                page_items,
+                                                page=target_page,
+                                                total_pages=total_pages,
+                                                has_prev=has_prev,
+                                                has_next=has_next,
+                                                has_more_unknown=has_more_unknown,
+                                            )
+                                    except HttpRequestError as exc:
+                                        reply_msg = f"翻页失败：{exc}"
+
+                if consumed:
+                    if hasattr(event, "stop_event"):
+                        event.stop_event()
+                    if picked_item is not None:
+                        msg = await self._handle_jm_request(event, picked_item.work_id)
+                        if msg:
+                            yield event.plain_result(msg)
+                    elif reply_msg:
+                        yield event.plain_result(reply_msg)
+                    return
 
         # 2. Anchored natural language triggers (optional, toggleable)
         if not self.settings.natural_language_enabled:

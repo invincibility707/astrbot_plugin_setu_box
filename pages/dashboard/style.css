@@ -415,6 +415,61 @@ body {
   padding: 18px 20px;
 }
 
+.card-compact {
+  padding: 14px 18px;
+}
+
+.limit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+}
+
+.limit-meta {
+  flex: 1 1 320px;
+  min-inline-size: 0;
+}
+
+.limit-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.limit-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.preset-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-preset.is-active {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.limit-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.input-compact-num {
+  inline-size: 92px;
+  padding-block: 5px;
+  text-align: center;
+}
+
 .card h2 {
   margin: 0;
   font-size: 1.04rem;
@@ -589,6 +644,24 @@ textarea {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
+.inline-toggle.qual-original {
+  color: var(--pink);
+  border-color: color-mix(in srgb, var(--pink) 48%, transparent);
+  background: color-mix(in srgb, var(--pink) 12%, transparent);
+}
+
+.inline-toggle.qual-regular {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 44%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.inline-toggle.qual-small {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 44%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
 .field.is-dimmed {
   opacity: 0.58;
 }
@@ -672,10 +745,11 @@ textarea {
   --label-2: "总开关";
   --label-3: "内容分级";
   --label-4: "模块授权";
-  --label-5: "是否自动撤回";
-  --label-6: "防风控覆盖";
-  --label-7: "备注";
-  --label-8: "操作";
+  --label-5: "清晰度";
+  --label-6: "是否自动撤回";
+  --label-7: "防风控覆盖";
+  --label-8: "备注";
+  --label-9: "操作";
 }
 
 .sources-table {
@@ -721,6 +795,7 @@ textarea {
   .data-table td:nth-child(6)::before { content: var(--label-6) "："; color: var(--muted); font-weight: 600; }
   .data-table td:nth-child(7)::before { content: var(--label-7) "："; color: var(--muted); font-weight: 600; }
   .data-table td:nth-child(8)::before { content: var(--label-8) "："; color: var(--muted); font-weight: 600; }
+  .data-table td:nth-child(9)::before { content: var(--label-9) "："; color: var(--muted); font-weight: 600; }
 }
 
 .empty-cell,

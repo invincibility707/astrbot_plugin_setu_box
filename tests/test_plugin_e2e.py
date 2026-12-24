@@ -446,6 +446,526 @@ class TestPluginE2EAndCompliance(unittest.IsolatedAsyncioTestCase):
         pol.auto_revoke_override = None
         self.assertEqual(self.plugin._effective_revoke_delay(pol, "setu"), 0)
 
+    async def test_doujinshi_max_pages_default_hot_override_unlimited_and_prompt(self):
+        """Verify default=100, 0=unlimited, Dashboard /settings/save override, and exact truncation notice."""
+        from io import BytesIO
+        from PIL import Image
+        from astrbot_plugin_setu_box.models import DoujinshiWork, SessionPolicy
+        from astrbot_plugin_setu_box.settings import PluginSettings
+
+        # 1. Config normalization defaults & bounds
+        self.assertEqual(PluginSettings.from_config({}).doujinshi_max_pages, 100)
+        self.assertEqual(PluginSettings.from_config({"doujinshi_max_pages": 0}).doujinshi_max_pages, 0)
+        self.assertEqual(PluginSettings.from_config({"doujinshi_max_pages": 80}).doujinshi_max_pages, 80)
+        self.assertEqual(PluginSettings.from_config({"doujinshi_max_pages": 1500}).doujinshi_max_pages, 1000)
+        self.assertEqual(PluginSettings.from_config({"doujinshi_max_pages": 2}).doujinshi_max_pages, 5)
+
+        # 2. Dashboard /settings/save validation & roundtrip
+        bad = await self.plugin.dashboard.handle_settings_save({"doujinshi_max_pages": 3})
+        self.assertEqual(bad["status"], "error")
+        bad_bool = await self.plugin.dashboard.handle_settings_save({"doujinshi_max_pages": True})
+        self.assertEqual(bad_bool["status"], "error")
+
+        res_set = await self.plugin.dashboard.handle_settings_save({"doujinshi_max_pages": 8})
+        self.assertEqual(res_set["status"], "ok")
+        self.assertEqual(res_set["doujinshi_max_pages"], 8)
+        self.assertTrue(res_set["doujinshi_max_pages_overridden"])
+
+        ov = await self.plugin.dashboard.handle_overview()
+        self.assertEqual(ov["settings"]["doujinshi_max_pages"], 8)
+        self.assertTrue(ov["settings"]["doujinshi_max_pages_overridden"])
+
+        # 3. Truncation prompt shows total, limit, kept target (even with 1 failed page), and skipped count
+        buf = BytesIO()
+        Image.new("RGB", (32, 32), color=(200, 180, 220)).save(buf, format="JPEG")
+        fake_jpg = buf.getvalue()
+
+        async def _fake_download_bytes(url: str, max_bytes: int = 0):
+            if url.endswith("/p2.jpg"):
+                raise RuntimeError("mock transient error")
+            return fake_jpg
+
+        self.plugin.http.download_bytes = _fake_download_bytes  # type: ignore[method-assign]
+
+        work = DoujinshiWork(
+            source="jm",
+            work_id="123456",
+            title="超页数测试本",
+            page_urls=[f"https://cdn.local/p{i}.jpg" for i in range(1, 13)],  # 12 pages
+        )
+        ev1 = AstrMessageEvent("/随机本子", group_id="667788", user_id="u80")
+        pol = SessionPolicy(session_id="aiocqhttp:GroupMessage:667788", rating_mode="mix")
+        err1 = await self.plugin._package_and_send_work(
+            ev1,
+            work,
+            policy=pol,
+            format_override="pdf",
+            platform="telegram",
+            session_id="aiocqhttp:GroupMessage:667788",
+            group_id="667788",
+            user_id="u80",
+        )
+        self.assertIsNone(err1)
+        sent_text_1 = "\n".join(
+            getattr(c, "text", "") for msg in ev1.sent_chains for c in getattr(msg, "chain", [])
+        )
+        self.assertIn("提示：原作品共 12 页，超出单本上限 8 页，已截取前 8 页，略过 4 页。", sent_text_1)
+        self.assertIn("有 1 页下载失败已自动跳过", sent_text_1)
+
+        # 4. Hot-override to 0 (unlimited) -> all 12 pages requested, no truncation prompt
+        res_unlim = await self.plugin.dashboard.handle_settings_save({"doujinshi_max_pages": 0})
+        self.assertEqual(res_unlim["doujinshi_max_pages"], 0)
+        ev2 = AstrMessageEvent("/随机本子", group_id="667788", user_id="u81")
+        err2 = await self.plugin._package_and_send_work(
+            ev2,
+            work,
+            policy=pol,
+            format_override="pdf",
+            platform="telegram",
+            session_id="aiocqhttp:GroupMessage:667788",
+            group_id="667788",
+            user_id="u81",
+        )
+        self.assertIsNone(err2)
+        sent_text_2 = "\n".join(
+            getattr(c, "text", "") for msg in ev2.sent_chains for c in getattr(msg, "chain", [])
+        )
+        self.assertIn("11 页", sent_text_2)  # 12 total - 1 failed = 11 packaged
+        self.assertNotIn("超出单本上限", sent_text_2)
+
+    async def test_search_doujinshi_pagination_local_cache_cross_api_and_cancel(self):
+        """Verify /搜本子 & /查本子 direct jump, local cached flip, cross-API lazy fetch, page-local pick, and cancel."""
+        from astrbot_plugin_setu_box.models import DoujinshiSearchBatch
+
+        self.plugin.store.upsert_session_policy(
+            self.plugin.store.resolve_effective_policy(self.plugin.settings, "aiocqhttp:GroupMessage:g_page", "g_page", "u1")
+        )
+        pol = self.plugin.store.get_session_policy("aiocqhttp:GroupMessage:g_page")
+        pol.rating_mode = "mix"
+        self.plugin.store.upsert_session_policy(pol)
+
+        # Simulate 2 JM API pages: API page 1 has 10 items (101..110), API page 2 has 9 items (201..209), total=19
+        api_calls: list[int] = []
+
+        async def _fake_batch(keyword: str, *, api_page: int = 1, custom_blocked_tags=(), domains=None):
+            api_calls.append(api_page)
+            if api_page == 1:
+                items = [
+                    DoujinshiSearchItem(source="jm", work_id=str(100 + i), title=f"{keyword} 作品#{i}", author=f"A{i}")
+                    for i in range(1, 11)
+                ]
+                return DoujinshiSearchBatch(items=items, api_page=1, raw_count=10, total_hint=19, has_more_api=True)
+            if api_page == 2:
+                items = [
+                    DoujinshiSearchItem(source="jm", work_id=str(200 + i), title=f"{keyword} 续集#{i}", author=f"B{i}")
+                    for i in range(1, 10)
+                ]
+                return DoujinshiSearchBatch(items=items, api_page=2, raw_count=9, total_hint=19, has_more_api=False)
+            return DoujinshiSearchBatch(items=[], api_page=api_page, raw_count=0, total_hint=19, has_more_api=False)
+
+        self.plugin.dj_engine.search_jm_batch = _fake_batch  # type: ignore[method-assign]
+
+        picked_ids: list[str] = []
+
+        async def _fake_jm_req(event, body: str):
+            picked_ids.append(body)
+            return f"已触发下载 JM{body}"
+
+        self.plugin._handle_jm_request = _fake_jm_req  # type: ignore[method-assign]
+
+        # 1. Initial /查本子 starts on page 1 (8 items: 101..108) with only 1 API call
+        ev1 = AstrMessageEvent("/查本子 碧蓝档案", group_id="g_page", user_id="u10")
+        await _collect_gen(self.plugin.cmd_search_doujinshi(ev1))
+        self.assertEqual(api_calls, [1])
+        self.assertEqual(len(ev1.sent_chains), 1)
+        sess = self.plugin._search_sessions["aiocqhttp:GroupMessage:g_page"]
+        self.assertEqual(sess.page, 1)
+        self.assertEqual([x.work_id for x in sess.items], [str(100 + i) for i in range(1, 9)])
+
+        def _out_text(items_out) -> str:
+            return "".join(str(x[1]) if isinstance(x, tuple) and len(x) > 1 else str(x) for x in items_out)
+
+        # 2. Prev on page 1 gives friendly hint and keeps session alive
+        ev_prev1 = AstrMessageEvent("上一页", group_id="g_page", user_id="u11")
+        out_prev1 = await _collect_gen(self.plugin.on_message_interaction(ev_prev1))
+        self.assertTrue(ev_prev1.stopped)
+        self.assertIn("第 1 页", _out_text(out_prev1))
+
+        # 3. Next -> page 2 needs 16 items > 10 cached -> seamlessly fetches API page 2!
+        ev_next = AstrMessageEvent("下一页", group_id="g_page", user_id="u11")
+        await _collect_gen(self.plugin.on_message_interaction(ev_next))
+        self.assertTrue(ev_next.stopped)
+        self.assertEqual(api_calls, [1, 2])
+        self.assertEqual(sess.page, 2)
+        self.assertEqual(
+            [x.work_id for x in sess.items],
+            ["109", "110", "201", "202", "203", "204", "205", "206"],
+        )
+
+        # 4. Jump to page 3 ("第3页") uses local cache (0 extra API calls!) -> 3 items (207..209)
+        ev_p3 = AstrMessageEvent("第3页", group_id="g_page", user_id="u12")
+        await _collect_gen(self.plugin.on_message_interaction(ev_p3))
+        self.assertEqual(api_calls, [1, 2])
+        self.assertEqual(sess.page, 3)
+        self.assertEqual([x.work_id for x in sess.items], ["207", "208", "209"])
+
+        # 5. Next past last page (page 3 of 3) gives friendly end-of-list notice
+        ev_end = AstrMessageEvent("n", group_id="g_page", user_id="u12")
+        out_end = await _collect_gen(self.plugin.on_message_interaction(ev_end))
+        self.assertTrue(ev_end.stopped)
+        self.assertIn("最后一页", _out_text(out_end))
+
+        # 6. Pick "2" on page 3 selects page-local item #2 (JM208) and closes session!
+        ev_pick = AstrMessageEvent("2", group_id="g_page", user_id="u13")
+        out_pick = await _collect_gen(self.plugin.on_message_interaction(ev_pick))
+        self.assertTrue(ev_pick.stopped)
+        self.assertEqual(picked_ids, ["208"])
+        self.assertIn("JM208", _out_text(out_pick))
+        self.assertNotIn("aiocqhttp:GroupMessage:g_page", self.plugin._search_sessions)
+
+        # 7. Direct jump command `/搜本子 碧蓝档案 2` + cancel reply closes session cleanly
+        api_calls.clear()
+        ev_direct = AstrMessageEvent("/搜本子 碧蓝档案 2", group_id="g_page", user_id="u14")
+        await _collect_gen(self.plugin.cmd_search_doujinshi(ev_direct))
+        self.assertEqual(api_calls, [1, 2])
+        self.assertEqual(self.plugin._search_sessions["aiocqhttp:GroupMessage:g_page"].page, 2)
+
+        ev_cancel = AstrMessageEvent("取消", group_id="g_page", user_id="u14")
+        out_cancel = await _collect_gen(self.plugin.on_message_interaction(ev_cancel))
+        self.assertTrue(ev_cancel.stopped)
+        self.assertIn("已关闭", _out_text(out_cancel))
+        self.assertNotIn("aiocqhttp:GroupMessage:g_page", self.plugin._search_sessions)
+
+        # After cancel, sending "下一页" in chat is NOT intercepted
+        ev_chat = AstrMessageEvent("下一页", group_id="g_page", user_id="u15")
+        await _collect_gen(self.plugin.on_message_interaction(ev_chat))
+        self.assertFalse(ev_chat.stopped)
+
+    async def test_setu_image_quality_precedence_and_dashboard_session_override(self):
+        """Verify precedence: command quality > session override > global default, plus Dashboard upsert validation."""
+        from io import BytesIO
+        from PIL import Image
+
+        # 1. Dashboard session upsert validates & persists image_quality_override
+        bad_q = await self.plugin.dashboard.handle_session_upsert(
+            {"session_id": "aiocqhttp:GroupMessage:g_qual", "rating_mode": "sfw", "image_quality_override": "ultra"}
+        )
+        self.assertEqual(bad_q["status"], "error")
+
+        ok_q = await self.plugin.dashboard.handle_session_upsert(
+            {"session_id": "aiocqhttp:GroupMessage:g_qual", "rating_mode": "sfw", "image_quality_override": "small"}
+        )
+        self.assertEqual(ok_q["status"], "ok")
+        self.assertEqual(ok_q["session"]["image_quality_override"], "small")
+
+        # Prepare a 1600x800 PNG to distinguish small (720x360) vs original (1600x800)
+        buf = BytesIO()
+        Image.new("RGB", (1600, 800), color=(120, 160, 210)).save(buf, format="PNG")
+        big_png = buf.getvalue()
+
+        art = SetuArtwork(
+            source="lolicon",
+            pid="778899",
+            title="清晰度测试图",
+            author="画师Q",
+            r18=False,
+            url="https://i.pixiv.re/regular.jpg",
+            original_url="https://i.pixiv.re/original.png",
+            regular_url="https://i.pixiv.re/regular.jpg",
+            small_url="https://i.pixiv.re/small.jpg",
+        )
+        self.assertEqual(art.candidate_urls("original")[0], "https://i.pixiv.re/original.png")
+        self.assertEqual(art.candidate_urls("small")[0], "https://i.pixiv.re/small.jpg")
+        self.assertEqual(art.candidate_urls("regular")[0], "https://i.pixiv.re/regular.jpg")
+
+        seen_qualities: list[str] = []
+
+        async def _fake_fetch_setu(**kwargs):
+            seen_qualities.append(kwargs.get("image_quality", ""))
+            return [art], []
+
+        async def _fake_dl(artworks, concurrency=4, image_quality="regular"):
+            seen_qualities.append(f"dl:{image_quality}")
+            return [(artworks[0], big_png)]
+
+        self.plugin.setu_engine.fetch_setu = _fake_fetch_setu  # type: ignore[method-assign]
+        self.plugin.setu_engine.download_artworks = _fake_dl  # type: ignore[method-assign]
+        self.plugin.settings.setu_cooldown_seconds = 0
+
+        # 2. Without per-command quality -> uses session override "small" (scaled to 720x360)
+        ev_sess = AstrMessageEvent("/setu 碧蓝档案", group_id="g_qual", user_id="uq1")
+        await _collect_gen(self.plugin.cmd_setu(ev_sess))
+        self.assertEqual(seen_qualities, ["small", "dl:small"])
+        imgs_small = [c for ch in ev_sess.sent_chains for c in ch.chain if isinstance(c, CompImage)]
+        self.assertEqual(len(imgs_small), 1)
+        with Image.open(BytesIO(imgs_small[0].data)) as im:
+            self.assertEqual(im.size, (720, 360))
+
+        # 3. With per-command quality "原图" -> overrides session "small", preserves 1600x800!
+        seen_qualities.clear()
+        ev_orig = AstrMessageEvent("/setu 碧蓝档案 原图", group_id="g_qual", user_id="uq2")
+        await _collect_gen(self.plugin.cmd_setu(ev_orig))
+        self.assertEqual(seen_qualities, ["original", "dl:original"])
+        imgs_orig = [c for ch in ev_orig.sent_chains for c in ch.chain if isinstance(c, CompImage)]
+        self.assertEqual(len(imgs_orig), 1)
+        with Image.open(BytesIO(imgs_orig[0].data)) as im:
+            self.assertEqual(im.size, (1600, 800))
+
+    async def test_onebot_403_permanent_space_auto_cleans_only_bot_files_and_revokes_group_file(self):
+        """On -403 permanent space full, delete ONLY oldest bot PDF/ZIP/DOCX, retry group upload, and delete on revoke."""
+        deleted_files: list[dict] = []
+        upload_attempts = 0
+        deleted_msgs: list[int] = []
+
+        class _QuotaBotApi:
+            async def call_action(self, action: str, **kwargs):
+                nonlocal upload_attempts
+                if action == "upload_file_stream":
+                    if kwargs.get("is_complete"):
+                        return {"file_path": f"/snowluma/cache/{kwargs['filename']}"}
+                    return {"status": "ok"}
+                if action == "upload_group_file":
+                    upload_attempts += 1
+                    if upload_attempts == 1:
+                        raise RuntimeError(
+                            "<ActionFailed status='failed', retcode=100, wording='group file upload failed: code=-403 msg=永久空间不足, 请清理文件列表后重试'>"
+                        )
+                    return {"message_id": 9901, "file_id": "/new_bot_pdf", "busid": 102}
+                if action == "get_group_root_files":
+                    return {
+                        "files": [
+                            # Human member file: MUST NEVER BE DELETED
+                            {"file_id": "/human_file", "file_name": "群友重要资料.pdf", "busid": 102, "uploader": 555555, "upload_time": 100, "file_size": 50_000_000},
+                            # Bot non-plugin file: MUST NOT BE DELETED
+                            {"file_id": "/bot_txt", "file_name": "readme.txt", "busid": 102, "uploader": 999999, "upload_time": 110, "file_size": 1000},
+                            # Bot oldest PDF: MUST BE DELETED (stub default self_id is "999999")
+                            {"file_id": "/old_bot_pdf", "file_name": "旧本子.pdf", "busid": 102, "uploader": 999999, "upload_time": 120, "file_size": 2_000_000},
+                        ]
+                    }
+                if action == "delete_group_file":
+                    deleted_files.append(dict(kwargs))
+                    return {"status": "ok"}
+                if action == "delete_msg":
+                    deleted_msgs.append(int(kwargs["message_id"]))
+                    return {"status": "ok"}
+                if action == "send_group_msg":
+                    return {"message_id": 9902}
+                return {"status": "ok"}
+
+        class _QuotaBot:
+            api = _QuotaBotApi()
+
+        payload = b"%PDF-1.4\n" + b"X" * 4096
+        file_path, display_name = self.plugin.artifacts.write_artifact("空间自愈本子", "pdf", payload)
+        ev = AstrMessageEvent("/随机本子", group_id="778899", user_id="123456", bot=_QuotaBot())
+        self.plugin._bot_clients["aiocqhttp"] = ev.bot
+
+        await self.plugin._send_file_artifact(
+            ev,
+            file_path,
+            display_name,
+            "已打包《空间自愈本子》",
+            platform="aiocqhttp",
+            session_id="aiocqhttp:GroupMessage:778899",
+            group_id="778899",
+            user_id="123456",
+            target_type="doujinshi",
+            delay_seconds=1,
+        )
+        self.assertEqual(upload_attempts, 2)
+        self.assertEqual([d["file_id"] for d in deleted_files], ["/old_bot_pdf"])
+        self.assertEqual(deleted_files[0]["busid"], 102)
+
+        # Simulate timer expiry -> process_due_revokes deletes chat msg AND the newly uploaded group file!
+        with self.plugin.store._lock:
+            self.plugin.store._conn.execute("UPDATE revoke_queue SET execute_at = 0")
+            self.plugin.store._conn.commit()
+        revoked_cnt = await self.plugin.process_due_revokes()
+        self.assertGreaterEqual(revoked_cnt, 2)
+        self.assertIn(9901, deleted_msgs)
+        self.assertIn("/new_bot_pdf", [d["file_id"] for d in deleted_files])
+
+    async def test_onebot_403_falls_back_to_private_and_reports_clear_error_on_total_fail(self):
+        """When group has 0 bot files to delete, fall back to upload_private_file; if that fails too, give clear -403 error."""
+        private_uploads: list[dict] = []
+        fail_private = False
+
+        class _FullGroupBotApi:
+            async def call_action(self, action: str, **kwargs):
+                if action == "upload_file_stream":
+                    if kwargs.get("is_complete"):
+                        return {"file_path": f"/snowluma/cache/{kwargs['filename']}"}
+                    return {"status": "ok"}
+                if action == "upload_group_file":
+                    raise RuntimeError("group file upload failed: code=-403 msg=永久空间不足, 请清理文件列表后重试")
+                if action == "get_group_root_files":
+                    return {
+                        "files": [
+                            {"file_id": "/member_only", "file_name": "别人的大文件.pdf", "busid": 102, "uploader": 888888, "upload_time": 100, "file_size": 99_000_000}
+                        ]
+                    }
+                if action == "upload_private_file":
+                    if fail_private:
+                        raise RuntimeError("not friend")
+                    private_uploads.append(dict(kwargs))
+                    return {"message_id": 5566}
+                if action == "send_group_msg":
+                    return {"message_id": 5567}
+                return {"status": "ok"}
+
+        class _FullGroupBot:
+            api = _FullGroupBotApi()
+
+        payload = b"%PDF-1.4\nhello"
+        file_path, display_name = self.plugin.artifacts.write_artifact("私聊兜底本子", "pdf", payload)
+        ev1 = AstrMessageEvent("/随机本子", group_id="889900", user_id="123456", bot=_FullGroupBot())
+
+        await self.plugin._send_file_artifact(
+            ev1,
+            file_path,
+            display_name,
+            "已打包《私聊兜底本子》",
+            platform="aiocqhttp",
+            session_id="aiocqhttp:GroupMessage:889900",
+            group_id="889900",
+            user_id="123456",
+            target_type="doujinshi",
+            delay_seconds=0,
+        )
+        self.assertEqual(len(private_uploads), 1)
+        self.assertEqual(private_uploads[0]["user_id"], 123456)
+        sent_notice = "\n".join(
+            getattr(c, "text", "") for ch in ev1.sent_chains for c in getattr(ch, "chain", [])
+        )
+        self.assertIn("已自动改发至你的私聊", sent_notice)
+
+        # Case 2: Private fallback also fails -> clear -403 error without misleading stream/base64 hint
+        fail_private = True
+        ev2 = AstrMessageEvent("/随机本子", group_id="889900", user_id="123456", bot=_FullGroupBot())
+        with self.assertRaises(RuntimeError) as ctx:
+            await self.plugin._send_file_artifact(
+                ev2,
+                file_path,
+                display_name,
+                "已打包《私聊兜底本子》",
+                platform="aiocqhttp",
+                session_id="aiocqhttp:GroupMessage:889900",
+                group_id="889900",
+                user_id="123456",
+                target_type="doujinshi",
+                delay_seconds=0,
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("永久文件空间已满", err_msg)
+        self.assertIn("-403", err_msg)
+        self.assertNotIn("upload_file_stream", err_msg)
+
+    async def test_onebot_403_doujinshi_goes_directly_to_private_file_without_forward(self):
+        """On -403 permanent space full (with 0 bot files), deliver PDF directly via upload_private_file with zero forward calls."""
+        import asyncio
+        import time
+        from io import BytesIO
+        from PIL import Image
+        from astrbot_plugin_setu_box.models import DoujinshiWork, SessionPolicy
+
+        buf = BytesIO()
+        Image.new("RGB", (64, 96), color=(140, 170, 220)).save(buf, format="PNG")
+        page_png = buf.getvalue()
+
+        async def _fake_dl(url: str, max_bytes: int = 0):
+            return page_png
+
+        self.plugin.http.download_bytes = _fake_dl  # type: ignore[method-assign]
+
+        private_uploads: list[dict] = []
+        forward_calls: list[str] = []
+
+        class _FullSpaceBotApi:
+            async def call_action(self, action: str, **kwargs):
+                if action == "upload_file_stream":
+                    if kwargs.get("is_complete"):
+                        return {"file_path": f"/snowluma/cache/{kwargs['filename']}"}
+                    return {"status": "ok"}
+                if action == "upload_group_file":
+                    raise RuntimeError("group file upload failed: code=-403 msg=永久空间不足, 请清理文件列表后重试")
+                if action == "get_group_root_files":
+                    return {"files": [{"file_id": "/member", "file_name": "big.pdf", "busid": 102, "uploader": 555555, "upload_time": 100, "file_size": 99_000_000}]}
+                if action == "upload_private_file":
+                    private_uploads.append(dict(kwargs))
+                    return {"message_id": 66101}
+                if action in ("send_group_forward_msg", "send_forward_msg"):
+                    forward_calls.append(action)
+                    raise RuntimeError(
+                        "group message delivery was not confirmed: QQ returned no message receipt; check the conversation before retrying"
+                    )
+                if action == "get_group_msg_history":
+                    return {
+                        "messages": [
+                            {
+                                "message_id": 777001,
+                                "user_id": 999999,
+                                "time": int(time.time()),
+                                "raw_message": "[CQ:forward,id=abc]",
+                                "message": [{"type": "forward", "data": {"id": "abc"}}],
+                            }
+                        ]
+                    }
+                return {"status": "ok"}
+
+        class _FullSpaceBot:
+            api = _FullSpaceBotApi()
+
+        work = DoujinshiWork(
+            source="jm",
+            work_id="1499297",
+            title="直转私聊测试本",
+            page_urls=["https://cdn.local/p1.png", "https://cdn.local/p2.png"],
+        )
+        pol = SessionPolicy(session_id="aiocqhttp:GroupMessage:998877", rating_mode="r18")
+        ev = AstrMessageEvent("/随机本子", group_id="998877", user_id="123456", bot=_FullSpaceBot())
+
+        err = await self.plugin._package_and_send_work(
+            ev,
+            work,
+            policy=pol,
+            format_override="pdf",
+            platform="aiocqhttp",
+            session_id="aiocqhttp:GroupMessage:998877",
+            group_id="998877",
+            user_id="123456",
+        )
+        self.assertIsNone(err)
+        self.assertEqual(forward_calls, [])
+        self.assertEqual(len(private_uploads), 1)
+        self.assertEqual(private_uploads[0]["user_id"], 123456)
+        self.assertTrue(private_uploads[0]["file"].startswith("/snowluma/cache/"))
+        sent_notice = "\n".join(
+            getattr(c, "text", "") for ch in ev.sent_chains for c in getattr(ch, "chain", [])
+        )
+        self.assertIn("已自动改发至你的私聊", sent_notice)
+
+        # Also verify normal _send_forward_entries confirms SnowLuma unconfirmed delivery via history
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_sec):
+            return None
+
+        asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            await self.plugin._send_forward_entries(
+                ev,
+                [("图1", (page_png,))],
+                platform="aiocqhttp",
+                session_id="aiocqhttp:GroupMessage:998877",
+                group_id="998877",
+                user_id="123456",
+                target_type="setu",
+                delay_seconds=0,
+            )
+            self.assertEqual(forward_calls, ["send_group_forward_msg"])
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
 
 if __name__ == "__main__":
     unittest.main()
